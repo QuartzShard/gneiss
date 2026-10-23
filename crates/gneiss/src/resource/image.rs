@@ -6,9 +6,10 @@
 //! [`draw_pdc`](crate::ui::graphics::GContext::draw_pdc) and
 //! [`draw_pdc_sequence`](crate::ui::graphics::GContext::draw_pdc_sequence). Each type owns its
 //! firmware object and frees it on drop.
-use core::slice;
+use core::{cell::Cell, ops::Deref, slice};
 
 extern crate alloc;
+use alloc::rc::Rc;
 
 use crate::{
 	SyncCell, log,
@@ -18,7 +19,7 @@ use crate::{
 	},
 	status::StatusError,
 	sys,
-	ui::graphics::{Colour, Size, size},
+	ui::graphics::{Colour, Rectangle, Size, grect, size},
 };
 
 /// A palette several bitmaps can share, set with [`GBitMap::set_shared_palette`]. It holds 16
@@ -98,8 +99,7 @@ impl Recover for SharedPalette {
 
 /// A bitmap, loaded from an image resource.
 pub struct GBitMap {
-	inner:          *mut sys::GBitmap,
-	shared_palette: bool,
+	inner: *mut sys::GBitmap,
 }
 
 //	The following are currently absent from this type, and are either unimplemented!() or for a
@@ -114,28 +114,32 @@ impl GBitMap {
 	pub fn load(key: ImageKey) -> Option<Self> {
 		log::gneiss_log!(Debug, "Loading image resource {}", key.0.get());
 		let inner = unsafe { sys::gbitmap_create_with_resource(key.0.get()) };
-		(!inner.is_null()).then_some(GBitMap {
-			inner,
-			shared_palette: false,
-		})
+		(!inner.is_null()).then_some(GBitMap { inner })
+	}
+
+	/// A rectangle of this bitmap, sharing its pixels and palette. `rect` is in the coordinates of
+	/// the bitmap everything was cut from, and is clipped to this one's [`bounds`](Self::bounds).
+	/// The sub-bitmap keeps this one alive. `None` if the firmware is out of memory.
+	pub fn sub(self: &Rc<Self>, rect: Rectangle) -> Option<SubBitMap> {
+		SubBitMap::cut(self.inner, rect, Rc::clone(self))
 	}
 
 	/// The palette of a 1, 2 or 4-bit palettised bitmap, to recolour it in place. `None` for other
-	/// formats, and once [`set_shared_palette`](Self::set_shared_palette) has replaced it.
-	pub fn palette(&mut self) -> Option<&mut [Colour]> {
-		let format = unsafe { sys::gbitmap_get_format(self.inner) };
-		let mut palette_len = match format {
-			sys::GBitmapFormat_GBitmapFormat1BitPalette => Some(2),
-			sys::GBitmapFormat_GBitmapFormat2BitPalette => Some(4),
-			sys::GBitmapFormat_GBitmapFormat4BitPalette => Some(16),
-			_ => None,
+	/// formats.
+	///
+	/// Every bitmap cut from the same root with [`sub`](Self::sub) shares it, as does every bitmap
+	/// given the same [`SharedPalette`], so changing it recolours them all. They show the new
+	/// colours when next drawn: mark their layers dirty.
+	pub fn palette(&self) -> Option<&[Cell<Colour>]> {
+		let len = match unsafe { sys::gbitmap_get_format(self.inner) } {
+			sys::GBitmapFormat_GBitmapFormat1BitPalette => 2,
+			sys::GBitmapFormat_GBitmapFormat2BitPalette => 4,
+			sys::GBitmapFormat_GBitmapFormat4BitPalette => 16,
+			_ => return None,
 		};
-		palette_len
-			// SAFETY: Constructing the slice is not valid if it's pointing to shared memory
-			.take_if(|_| !self.shared_palette)
-			.map(|len| unsafe {
-				slice::from_raw_parts_mut(sys::gbitmap_get_palette(self.inner).cast(), len)
-			})
+		// SAFETY: a palettised bitmap's palette holds at least `len` colours, and lives as long as
+		// the bitmap or its root. Every view of it is shared and reaches it through cells
+		Some(unsafe { slice::from_raw_parts(sys::gbitmap_get_palette(self.inner).cast(), len) })
 	}
 
 	/// The top-left of [`bounds`](Self::bounds).
@@ -161,8 +165,8 @@ impl GBitMap {
 	/// Draw with `shared` instead of the bitmap's own palette, so several bitmaps can be recoloured
 	/// together.
 	pub fn set_shared_palette(&mut self, shared: &'static SharedPalette) {
-		// SAFETY: Takes &mut self, so no ref to the current palette exists - safe to destroy it.
-		self.shared_palette = true;
+		// SAFETY: &mut self means no palette() borrow is live and, for a root in an Rc, no
+		// sub-bitmap points at the palette the firmware frees here
 		unsafe {
 			sys::gbitmap_set_palette(self.inner, shared.as_sys_ptr(), false);
 		}
@@ -172,6 +176,45 @@ impl GBitMap {
 impl Drop for GBitMap {
 	fn drop(&mut self) {
 		unsafe { sys::gbitmap_destroy(self.inner) }
+	}
+}
+
+/// A rectangle of another bitmap, from [`GBitMap::sub`], sharing its pixels and palette. Use it
+/// as a [`GBitMap`]: [`BitmapLayer`](crate::ui::BitmapLayer) and
+/// [`draw_bitmap`](crate::ui::graphics::GContext::draw_bitmap) take it.
+pub struct SubBitMap {
+	bitmap: GBitMap,
+	root:   Rc<GBitMap>,
+}
+
+impl SubBitMap {
+	fn cut(base: *mut sys::GBitmap, rect: Rectangle, root: Rc<GBitMap>) -> Option<Self> {
+		// SAFETY: base is live, as root keeps it so; the firmware copies it and owns neither its
+		// pixels nor its palette, so destroying the copy frees only the copy. NULL on OOM
+		let inner = unsafe { sys::gbitmap_create_as_sub_bitmap(base, grect(rect)) };
+		(!inner.is_null()).then(|| Self {
+			bitmap: GBitMap { inner },
+			root,
+		})
+	}
+
+	/// A rectangle of this sub-bitmap, as for [`GBitMap::sub`].
+	pub fn sub(&self, rect: Rectangle) -> Option<SubBitMap> {
+		Self::cut(self.bitmap.inner, rect, Rc::clone(&self.root))
+	}
+}
+
+impl Deref for SubBitMap {
+	type Target = GBitMap;
+
+	fn deref(&self) -> &GBitMap {
+		&self.bitmap
+	}
+}
+
+impl core::borrow::Borrow<GBitMap> for SubBitMap {
+	fn borrow(&self) -> &GBitMap {
+		&self.bitmap
 	}
 }
 
