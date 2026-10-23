@@ -417,6 +417,19 @@ macro_rules! AccelDataService_raw {
 	};
 }
 
+impl AccelDataService {
+	/// Sample at `rate`. You must be subscribed to the service. Returns `false` if firmware refused.
+	pub fn set_sampling_rate(rate: accel::SamplingRate) -> bool {
+		unsafe { sys::accel_service_set_sampling_rate(rate as u8) == 0 }
+	}
+
+	/// Change the batch size from the previous subscription. Returns `false` if the firmware is out
+	/// of memory or you're not subscribed to this event.
+	pub fn set_samples_per_update(samples: core::num::NonZeroU32) -> bool {
+		unsafe { sys::accel_service_set_samples_per_update(samples.get()) == 0 }
+	}
+}
+
 /// Called with a batch of raw accelerometer samples and the timestamp (in ms) of the
 /// first sample, every `SubscribeArg` samples.
 /// Shares the OS subscription slot with [`AccelDataService`].
@@ -434,6 +447,17 @@ impl Service for AccelRawDataService {
 	}
 }
 runtime_subscribe!(AccelRawDataService, accel_data_service_unsubscribe);
+impl AccelRawDataService {
+	/// As for [`AccelDataService::set_sampling_rate`].
+	pub fn set_sampling_rate(rate: accel::SamplingRate) -> bool {
+		AccelDataService::set_sampling_rate(rate)
+	}
+
+	/// As for [`AccelDataService::set_samples_per_update`].
+	pub fn set_samples_per_update(samples: core::num::NonZeroU32) -> bool {
+		AccelDataService::set_samples_per_update(samples)
+	}
+}
 impl Peekable for AccelRawDataService {
 	type Output = Option<(accel::Sample, u64)>;
 	type PeekArgs = ();

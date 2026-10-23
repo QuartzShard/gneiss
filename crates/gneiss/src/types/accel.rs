@@ -1,6 +1,17 @@
 //! Accelerometer readings and tap events.
 use crate::sys;
 
+/// How often the accelerometer samples. Default 25Hz
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum SamplingRate {
+	Hz10  = sys::AccelSamplingRate_ACCEL_SAMPLING_10HZ,
+	#[default]
+	Hz25  = sys::AccelSamplingRate_ACCEL_SAMPLING_25HZ,
+	Hz50  = sys::AccelSamplingRate_ACCEL_SAMPLING_50HZ,
+	Hz100 = sys::AccelSamplingRate_ACCEL_SAMPLING_100HZ,
+}
+
 /// The axis a tap was along.
 pub enum Axis {
 	X,
