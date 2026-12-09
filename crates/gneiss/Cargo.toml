@@ -1,6 +1,6 @@
 [package]
 name              = "gneiss"
-version           = "0.6.1"
+version           = "0.6.2"
 description       = "Safe Rust SDK for Pebble watchapps and watchfaces"
 keywords          = ["pebble", "pebbleos", "smartwatch", "watchface"]
 categories        = ["embedded", "no-std"]
