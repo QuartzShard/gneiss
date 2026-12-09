@@ -27,7 +27,7 @@ pub enum TextAlignment {
 ///
 /// For text built and used straight away, such as a menu row formatted while it's drawn,
 /// [`StackText`] needs no allocation.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct HeapText {
 	// empty, or NUL-terminated with no interior NUL
 	bytes: Vec<u8>,
@@ -136,6 +136,7 @@ impl From<String> for HeapText {
 ///
 /// Text that doesn't fit is cut at a character boundary, and the write returns an error. NUL bytes
 /// are dropped.
+#[derive(Clone)]
 #[repr(C)]
 pub struct StackText<const N: usize> {
 	// bytes and nul are contiguous, as N + 1 bytes: the text, then its NUL

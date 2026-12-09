@@ -1156,7 +1156,7 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "gneiss"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
@@ -1169,7 +1169,7 @@ dependencies = [
 
 [[package]]
 name = "gneiss-build"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "bytemuck",
  "cargo_metadata",
@@ -1197,7 +1197,7 @@ dependencies = [
 
 [[package]]
 name = "gneiss-macros"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "darling",
  "prettyplease",
@@ -1211,7 +1211,7 @@ dependencies = [
 
 [[package]]
 name = "gneiss-sys"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "gneiss-types",
  "mutually_exclusive_features",
@@ -1219,7 +1219,7 @@ dependencies = [
 
 [[package]]
 name = "gneiss-types"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "bytemuck",
  "clap",

@@ -1,6 +1,6 @@
 [package]
 name = "gneiss-build"
-version = "0.6.1"
+version = "0.6.2"
 description = "Build-time resource compiling and bundling for gneiss apps"
 edition.workspace = true
 license.workspace = true
