@@ -6,7 +6,7 @@
 //!
 //! - reading: `AppMessageService` hands a `DictHandle`; `get`, `get_array_slot`
 //!   and `iter` pull typed values out by key.
-//! - writing: `Outbox::open` + `set` build a reply/message under the same keys.
+//! - writing: `Outbox::try_open` + `set` build a reply/message under the same keys.
 extern crate alloc;
 
 use gneiss::{
@@ -112,9 +112,7 @@ fn or_none(value: Option<impl Into<i32>>) -> HeapText {
 
 #[gneiss::service(TickService, TimeUnits::SECONDS)]
 fn on_tick(time: DateTime, _changed: TimeUnits) {
-	// SAFETY: no DictHandle view is live here; the buffers are open (the
-	// AppMessage service opened them at registration).
-	let Some(mut outbox) = (unsafe { Outbox::open() }) else {
+	let Some(mut outbox) = Outbox::try_open() else {
 		BOARD.set_line(
 			&mut UiGuard::enter(),
 			Slot::Sent as usize,

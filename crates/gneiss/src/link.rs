@@ -36,7 +36,7 @@
 //!
 //! [`Outbox`] builds a message, which sends when it drops. Only one can be open at a time, so
 //! opening fails while a message is still in flight, until its [`AppMessageEvent::Sent`] or
-//! [`AppMessageEvent::Failed`] arrives.
+//! [`AppMessageEvent::Failed`] arrives. Open it with [`Outbox::try_open`]:
 //!
 //! ```no_run,standalone_crate
 //! # use gneiss::{link::*, service::*, time::*};
@@ -44,8 +44,7 @@
 //! # mod message_keys { use gneiss::dict::SingleKey; pub const Status: SingleKey = SingleKey::new(1); pub const Minute: SingleKey = SingleKey::new(2); }
 //! #[gneiss::service(TickService, TimeUnits::MINUTES)]
 //! fn on_minute(time: DateTime, _changed: TimeUnits) {
-//!     // SAFETY: no DictHandle is live outside the AppMessage handler
-//!     let Some(mut outbox) = (unsafe { Outbox::open() }) else {
+//!     let Some(mut outbox) = Outbox::try_open() else {
 //!         return; // the last message is still in flight
 //!     };
 //!     let _ = outbox.set(message_keys::Status, c"tick");
@@ -53,13 +52,15 @@
 //! } // sends here
 //! ```
 //!
-//! [`Outbox::open`] is `unsafe` because opening reuses the dictionary buffer, so no
-//! [`DictHandle`] may still be reading it. Inside the AppMessage handler, reply with
-//! [`Outbox::open_after`], which takes the handle you're done with.
-use core::ptr;
+//! Opening rewrites the outbox buffer, which the [`OutboxView`] of a sent or failed message still
+//! reads, so `try_open` returns `None` while one is live. To reply from those events, hand the view
+//! to [`Outbox::open_after`]. [`Outbox::open`] skips the check, and is `unsafe`.
+use core::{ops::Deref, ptr};
 
 use crate::{
+	SyncCell,
 	dict::{DictHandle, DictionaryError, SingleKey, ToTuple},
+	fail::PblUnwrap,
 	log, sys,
 };
 
@@ -83,10 +84,10 @@ pub enum AppMessageEvent<'msg> {
 		reason: AppMessageError,
 	},
 	Sent {
-		outbox: DictHandle<'msg>,
+		outbox: OutboxView<'msg>,
 	},
 	Failed {
-		outbox: DictHandle<'msg>,
+		outbox: OutboxView<'msg>,
 		reason: AppMessageError,
 	},
 }
@@ -124,30 +125,79 @@ pub struct BufferSizes {
 	pub outbox: Option<u32>,
 }
 
+/// Whether an [`OutboxView`] is live
+static VIEWING: SyncCell<bool> = SyncCell::new(false);
+
+/// The message just sent, or that failed to send, read from the outbox buffer. Opening the outbox
+/// rewrites that buffer, so [`Outbox::try_open`] returns `None` until this drops.
+///
+/// Forgetting or otherwise leaking a view makes every later `try_open` return `None`. Don't do
+/// that.
+pub struct OutboxView<'msg> {
+	handle: DictHandle<'msg>,
+}
+
+impl OutboxView<'_> {
+	/// View the outbox through `ptr`, holding off [`Outbox::try_open`] until the view drops.
+	///
+	/// # Safety
+	/// `ptr` is a valid, non-null outbox `DictionaryIterator` for as long as the view lives, such
+	/// as the one the firmware hands its sent or failed handler for the call, and no [`Outbox`] is
+	/// open on it.
+	pub unsafe fn from_raw(ptr: *mut sys::DictionaryIterator) -> Self {
+		VIEWING.set(true);
+		Self {
+			// SAFETY: passed on
+			handle: unsafe { DictHandle::from_raw(ptr) },
+		}
+	}
+}
+
+impl<'msg> Deref for OutboxView<'msg> {
+	type Target = DictHandle<'msg>;
+
+	fn deref(&self) -> &DictHandle<'msg> {
+		&self.handle
+	}
+}
+
+impl Drop for OutboxView<'_> {
+	fn drop(&mut self) {
+		VIEWING.set(false);
+	}
+}
+
 /// The outbound dictionary; sends on drop (or explicit [`Self::send`]).
 pub struct Outbox<'msg> {
 	handle: DictHandle<'msg>,
 }
 
 impl<'msg> Outbox<'msg> {
-	/// Open the outbox after finishing with a read-only view, consuming it so no
-	/// reference into that view survives the `begin` this triggers.
-	/// Return will always be `Some` in the Sent/Failed handlers
-	pub fn open_after(view: DictHandle<'msg>) -> Option<Outbox<'msg>> {
-		#[allow(
-			clippy::drop_non_drop,
-			reason = "Strictly speaking, view must NOT exist by the time open is called"
-		)]
+	/// Open the outbox after finishing with the view of the message just sent or failed, consuming
+	/// it so nothing still reads the buffer opening rewrites. Nothing is in flight while a view is
+	/// live, so this always opens.
+	pub fn open_after(view: OutboxView<'msg>) -> Outbox<'msg> {
 		drop(view);
+		// SAFETY: the view was the only reader of the outbox buffer
+		unsafe { Self::open() }.pbl_expect(c"outbox open after a view")
+	}
+
+	/// Open the outbox. `None` if it is already open or a message is in flight, or while an
+	/// [`OutboxView`] is live.
+	pub fn try_open() -> Option<Outbox<'msg>> {
+		if VIEWING.get() {
+			return None;
+		}
+		// SAFETY: no OutboxView is live, and inbox views read their own buffer
 		unsafe { Self::open() }
 	}
 
 	/// Open the outbox. `None` if it is already open (there cannot be two live
 	/// writers on the one dict).
 	/// # Safety
-	/// Must not be called while any reference into the outbox dictionary (a
-	/// `DictHandle` view or its `Refs`) is live: `begin` invalidates it. The safe
-	/// [`Self::open_after`] consumes the view for you.
+	/// Must not be called while any reference into the outbox dictionary (an
+	/// [`OutboxView`] or its `Refs`) is live: `begin` invalidates it.
+	/// [`Self::try_open`] checks for one, and [`Self::open_after`] consumes it.
 	pub unsafe fn open() -> Option<Outbox<'msg>> {
 		// SAFETY: begin() doesn't deref dict_ptr, it replaces it with a pointer to the outbox
 		let mut dict_ptr = ptr::null_mut();

@@ -1020,7 +1020,7 @@ macro_rules! AppMessageService_raw {
 			) {
 				$f(
 					::gneiss::link::AppMessageEvent::Sent {
-						outbox: unsafe { ::gneiss::dict::DictHandle::from_raw(dict) },
+						outbox: unsafe { ::gneiss::link::OutboxView::from_raw(dict) },
 					},
 					ctx.cast::<<$s as ::gneiss::service::Service>::Context>()
 						.as_mut(),
@@ -1033,7 +1033,7 @@ macro_rules! AppMessageService_raw {
 			) {
 				$f(
 					::gneiss::link::AppMessageEvent::Failed {
-						outbox: unsafe { ::gneiss::dict::DictHandle::from_raw(dict) },
+						outbox: unsafe { ::gneiss::link::OutboxView::from_raw(dict) },
 						reason: reason.into(),
 					},
 					ctx.cast::<<$s as ::gneiss::service::Service>::Context>()
