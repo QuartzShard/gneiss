@@ -120,6 +120,14 @@ impl From<&str> for HeapText {
 	}
 }
 
+impl From<&CStr> for HeapText {
+	fn from(s: &CStr) -> Self {
+		Self {
+			bytes: s.to_bytes_with_nul().to_vec(),
+		}
+	}
+}
+
 impl From<String> for HeapText {
 	/// Reuses the string's allocation.
 	fn from(s: String) -> Self {

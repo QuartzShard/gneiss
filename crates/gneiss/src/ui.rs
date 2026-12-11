@@ -80,8 +80,12 @@
 //!
 //! [`graphics`] draws with the firmware's own primitives through
 //! [`GContext`](graphics::GContext), or with `embedded-graphics` straight into the framebuffer.
+#[cfg(pbl_microphone)]
+use core::ffi::{CStr, c_void};
 use core::ptr::NonNull;
 
+#[cfg(pbl_microphone)]
+use crate::dictation::{Dictation, DictationError, DictationStyle};
 use crate::{
 	SyncCell,
 	fail::PblUnwrap,
@@ -230,7 +234,7 @@ impl Drop for UiGuard {
 
 /// A deferred UI action. The `bool` is `animated`.
 #[derive(Clone, Copy)]
-pub enum UiAction<'n> {
+enum UiAction<'n> {
 	Push(AnyWindow<'n>, bool),
 	Pop(bool),
 	PopAll(bool),
@@ -238,6 +242,8 @@ pub enum UiAction<'n> {
 	/// Reload a [`MenuWindow`]'s menu.
 	Reload(NonNull<sys::MenuLayer>),
 	ActionMenu(NonNull<sys::ActionMenuConfig>),
+	#[cfg(pbl_microphone)]
+	Dictate(NonNull<Dictation>),
 }
 
 /// UI actions deferred until the callback queuing them is done: navigation, and menu reloads.
@@ -368,6 +374,58 @@ impl<'n> UiQueue<'n> {
 		}
 	}
 
+	/// Dictate with `style`, then run `handler` with the transcription, or why there isn't one. See
+	/// [`dictation`](crate::dictation).
+	#[cfg(pbl_microphone)]
+	pub fn dictate(
+		&mut self,
+		style: DictationStyle,
+		handler: impl FnOnce(Result<&CStr, DictationError>, &mut UiQueue<'_>) + NoWindow + 'static,
+	) {
+		self.queue_dictation(style, core::ptr::null(), handler);
+	}
+
+	/// As [`dictate`](Self::dictate), but `handler` also gets `window`'s layout, or `None` while it
+	/// is unloaded. If `window` is dropped first, `handler` never runs.
+	#[cfg(pbl_microphone)]
+	pub fn dictate_into<W: TypedWindow<'n>>(
+		&mut self,
+		window: W,
+		style: DictationStyle,
+		handler: impl FnOnce(
+			Option<&mut W::Layout>,
+			&mut WindowCtx<'_, <W::Layout as Layout>::Data>,
+			Result<&CStr, DictationError>,
+			&mut UiQueue<'_>,
+		) + NoWindow
+		+ 'static,
+	) {
+		let window = window.into().ptr;
+		self.queue_dictation(style, window.cast(), move |outcome, queue| {
+			// SAFETY: a TypedWindow is a live gneiss window of its layout, and dropping it cancels
+			// this. The queue holds the guard, which excludes every other borrow into the window
+			let (layout, mut ctx) = unsafe {
+				let w = Window::<W::Layout>::window_data(window);
+				(&mut (*w).layout, WindowCtx::new(window, &raw mut (*w).data))
+			};
+			handler(layout.as_mut(), &mut ctx, outcome, queue);
+		});
+	}
+
+	#[cfg(pbl_microphone)]
+	fn queue_dictation(
+		&mut self,
+		style: DictationStyle,
+		owner: *const c_void,
+		handler: impl FnOnce(Result<&CStr, DictationError>, &mut UiQueue<'_>) + 'static,
+	) {
+		if self.len == Self::CAPACITY {
+			crate::log::gneiss_log!(Warn, "queue full");
+			return;
+		}
+		self.queue(UiAction::Dictate(Dictation::queued(style, owner, handler)));
+	}
+
 	/// Remove `window` from the window stack, wherever it is when this action runs.
 	pub fn remove(&mut self, window: impl Into<AnyWindow<'n>>, animated: bool) {
 		self.queue(UiAction::Remove(window.into(), animated));
@@ -422,6 +480,9 @@ impl Drop for UiQueue<'_> {
 						UiAction::ActionMenu(config) => {
 							sys::action_menu_open(config.as_ptr());
 						}
+						// dictate_into's window cancels it when dropped
+						#[cfg(pbl_microphone)]
+						UiAction::Dictate(dictation) => Dictation::run(dictation),
 					}
 				}
 			}

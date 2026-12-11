@@ -102,6 +102,8 @@ static DESTROYING: SyncCell<bool> = SyncCell::new(false);
 /// `window` must be a live window created by [`Window::new`], not used again, and `free` must free
 /// its user data.
 pub(super) unsafe fn drop_window(window: *mut sys::Window, free: unsafe fn(*mut c_void)) {
+	#[cfg(pbl_microphone)]
+	crate::dictation::cancel(window.cast());
 	// SAFETY: the window is live, and its handle, the only other way to it, is gone
 	unsafe {
 		let header = header(window);

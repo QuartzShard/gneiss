@@ -100,6 +100,8 @@ pub use gneiss_sys as sys;
 pub use linkme;
 
 pub mod alloc;
+#[cfg(pbl_microphone)]
+pub mod dictation;
 pub mod fail;
 pub mod fmt;
 

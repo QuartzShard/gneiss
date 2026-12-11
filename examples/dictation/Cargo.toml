@@ -1,0 +1,38 @@
+[package]
+name = "dictation"
+# authors[0] used as the watch-menu "company"
+authors = ["quartzshard"]
+version = "0.1.0"
+edition = "2024"
+
+[package.metadata.pebble]
+uuid = "ff1d79c7-1e53-46c4-9457-8ad2fad29eb7"
+watchface = false
+
+[package.metadata.pebble.resources.APP_ICON]
+file = "icon.png"
+target_platforms = ["emery", "basalt"]
+type = "icon"
+
+[dependencies.gneiss]
+path = "../../crates/gneiss"
+
+[build-dependencies.gneiss-build]
+path = "../../crates/gneiss-build"
+features = []
+
+[features]
+# Default platform, so a bare `cargo check` (rust-analyzer) builds + runs codegen.
+default = ["emery"]
+emery = ["gneiss/emery"]
+basalt = ["gneiss/basalt"]
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "none"
+debug = "line-tables-only"
+overflow-checks = false
+trim-paths = "all"
