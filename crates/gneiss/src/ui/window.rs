@@ -21,7 +21,7 @@ use crate::{
 /// While a [`UiGuard`] is held, such as inside a window callback, that waits until the guard is
 /// released, so the window stays on screen until the callback returns, and its data drops then.
 pub struct Window<C: Layout + 'static> {
-	pub(super) ptr: *mut sys::Window,
+	pub(super) ptr: NonNull<sys::Window>,
 	data:           PhantomData<Box<WindowData<C>>>,
 }
 
@@ -39,14 +39,14 @@ pub struct WindowCtx<'w, D = ()> {
 /// Shared access to a loaded window's layout and data, from [`AnyWindow::downcast`] or
 /// [`StaticWindow::borrow`].
 pub struct WindowRef<'r, C: Layout> {
-	ptr: *mut sys::Window,
+	ptr: NonNull<sys::Window>,
 	_p:  PhantomData<(&'r C, &'r C::Data)>,
 }
 
 /// A type-erased handle to a window, for navigation and [`AnyWindow::downcast`].
 #[derive(Clone, Copy)]
 pub struct AnyWindow<'w> {
-	pub(super) ptr: *mut sys::Window,
+	pub(super) ptr: NonNull<sys::Window>,
 	_p:             PhantomData<&'w sys::Window>,
 }
 
@@ -294,7 +294,8 @@ impl<C: Layout> Window<C> {
 	/// `WindowData<C>`. Dropping the handle frees its user data as a `WindowData<C>`.
 	pub(super) unsafe fn from_raw(ptr: *mut sys::Window) -> Self {
 		Self {
-			ptr,
+			// SAFETY: a window's, so not null
+			ptr:  unsafe { NonNull::new_unchecked(ptr) },
 			data: PhantomData,
 		}
 	}
@@ -320,14 +321,19 @@ impl<C: Layout> Window<C> {
 	pub fn as_ctx<'g>(&'g mut self, _ui: &'g mut UiGuard) -> WindowCtx<'g, C::Data> {
 		// SAFETY: &mut self excludes other borrows of this window; the UiGuard borrow excludes
 		// any window callback or UiQueue drain for as long as the result lives
-		unsafe { WindowCtx::new(self.ptr, &raw mut (*Self::window_data(self.ptr)).data) }
+		unsafe {
+			WindowCtx::new(
+				self.ptr.as_ptr(),
+				&raw mut (*Self::window_data(self.ptr.as_ptr())).data,
+			)
+		}
 	}
 
 	/// The window's layout. `None` while it is unloaded.
 	pub fn layout<'g>(&'g mut self, _ui: &'g mut UiGuard) -> Option<&'g mut C> {
 		// SAFETY: &mut self excludes other borrows of this window; the UiGuard borrow excludes
 		// any window callback or UiQueue drain for as long as the result lives
-		unsafe { &mut (*Self::window_data(self.ptr)).layout }.as_mut()
+		unsafe { &mut (*Self::window_data(self.ptr.as_ptr())).layout }.as_mut()
 	}
 
 	/// The whole `WindowData`, shared, for read-only access such as [`WindowRef`]'s. Anything that
@@ -500,10 +506,10 @@ impl<C: Layout> Window<C> {
 
 impl<C: Layout> Drop for Window<C> {
 	fn drop(&mut self) {
-		trace_ui!("drop", self.ptr, C);
-		// SAFETY: self.ptr is live, its handle is going, and free_data frees the WindowData<C>
+		trace_ui!("drop", self.ptr.as_ptr(), C);
+		// SAFETY: self.ptr.as_ptr() is live, its handle is going, and free_data frees the WindowData<C>
 		// new() installed
-		unsafe { drop_window(self.ptr, Self::free_data) };
+		unsafe { drop_window(self.ptr.as_ptr(), Self::free_data) };
 	}
 }
 
@@ -574,7 +580,7 @@ impl<'r, C: Layout + 'static> WindowRef<'r, C> {
 		// SAFETY: only built for a loaded window of these types, under a shared UiGuard borrow that
 		// excludes unloading and any &mut into its WindowData for 'r
 		unsafe {
-			Window::<C>::window_data_ref(self.ptr)
+			Window::<C>::window_data_ref(self.ptr.as_ptr())
 				.layout
 				.as_ref()
 				.unwrap_unchecked()
@@ -584,34 +590,34 @@ impl<'r, C: Layout + 'static> WindowRef<'r, C> {
 	/// The window's persistent data, if it has any.
 	pub fn data(&self) -> Option<&'r C::Data> {
 		// SAFETY: as for layout
-		unsafe { Window::<C>::window_data_ref(self.ptr) }
+		unsafe { Window::<C>::window_data_ref(self.ptr.as_ptr()) }
 			.data
 			.as_ref()
 	}
 
 	/// The raw window.
 	pub fn ptr(&self) -> *mut sys::Window {
-		self.ptr
+		self.ptr.as_ptr()
 	}
 }
 
 impl<'w> AnyWindow<'w> {
 	/// The raw window.
 	pub fn as_ptr(self) -> *mut sys::Window {
-		self.ptr
+		self.ptr.as_ptr()
 	}
 
 	/// Whether the window is loaded, from its `load` until its `unload`.
 	pub fn is_loaded(self) -> bool {
-		unsafe { sys::window_is_loaded(self.ptr) }
+		unsafe { sys::window_is_loaded(self.ptr.as_ptr()) }
 	}
 
 	pub fn is_on_stack(self) -> bool {
-		unsafe { sys::window_stack_contains_window(self.ptr) }
+		unsafe { sys::window_stack_contains_window(self.ptr.as_ptr()) }
 	}
 
 	pub fn is_on_top(self) -> bool {
-		unsafe { sys::window_stack_get_top_window() == self.ptr }
+		unsafe { sys::window_stack_get_top_window() == self.ptr.as_ptr() }
 	}
 
 	/// Shared access to the window's layout and data. `None` unless it is a loaded `Window<C>`.
@@ -623,7 +629,7 @@ impl<'w> AnyWindow<'w> {
 		// WindowData with its TypeId at offset 0, alive for 'w. The shared UiGuard borrow excludes
 		// any &mut into it
 		let tag = unsafe {
-			sys::window_get_user_data(self.ptr)
+			sys::window_get_user_data(self.ptr.as_ptr())
 				.cast::<TypeId>()
 				.as_ref()
 		}?;
@@ -631,7 +637,7 @@ impl<'w> AnyWindow<'w> {
 			return None;
 		}
 		// SAFETY: the tag matched, so this is a WindowData<C>
-		unsafe { Window::<C>::window_data_ref(self.ptr) }
+		unsafe { Window::<C>::window_data_ref(self.ptr.as_ptr()) }
 			.layout
 			.as_ref()?;
 		Some(WindowRef {
@@ -704,7 +710,7 @@ impl<C: Layout> StaticWindow<C> {
 		_ui: &mut UiGuard,
 		f: impl FnOnce(Option<&mut C>, &mut WindowCtx<'_, C::Data>) -> R,
 	) -> R {
-		let ptr = self.get().ptr;
+		let ptr = self.get().ptr.as_ptr();
 		// SAFETY: the slot holds a leaked Window<C>, never freed. Holding &mut UiGuard means no
 		// window callback is running and no other borrow into any window is live
 		let (layout, mut ctx) = unsafe {
@@ -778,7 +784,7 @@ pub(super) unsafe fn hand_arg_to<C: Layout + 'static>(window: AnyWindow<'_>, arg
 	// pointer: a running handler holds &mut to other fields only, and the appear trampoline takes
 	// `pending` out before it calls appear
 	unsafe {
-		let data = sys::window_get_user_data(window.ptr).cast::<WindowData<C>>();
+		let data = sys::window_get_user_data(window.ptr.as_ptr()).cast::<WindowData<C>>();
 		drop((&raw mut (*data).pending).replace(Some(arg)));
 	}
 }

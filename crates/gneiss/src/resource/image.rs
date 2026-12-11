@@ -6,7 +6,7 @@
 //! [`draw_pdc`](crate::ui::graphics::GContext::draw_pdc) and
 //! [`draw_pdc_sequence`](crate::ui::graphics::GContext::draw_pdc_sequence). Each type owns its
 //! firmware object and frees it on drop.
-use core::{cell::Cell, ops::Deref, slice};
+use core::{cell::Cell, ops::Deref, ptr::NonNull, slice};
 
 extern crate alloc;
 use alloc::rc::Rc;
@@ -99,7 +99,7 @@ impl Recover for SharedPalette {
 
 /// A bitmap, loaded from an image resource.
 pub struct GBitMap {
-	inner: *mut sys::GBitmap,
+	inner: NonNull<sys::GBitmap>,
 }
 
 //	The following are currently absent from this type, and are either unimplemented!() or for a
@@ -113,15 +113,15 @@ impl GBitMap {
 	/// Load the image resource `key`. `None` if the firmware is out of memory.
 	pub fn load(key: ImageKey) -> Option<Self> {
 		log::gneiss_log!(Debug, "Loading image resource {}", key.0.get());
-		let inner = unsafe { sys::gbitmap_create_with_resource(key.0.get()) };
-		(!inner.is_null()).then_some(GBitMap { inner })
+		NonNull::new(unsafe { sys::gbitmap_create_with_resource(key.0.get()) })
+			.map(|inner| GBitMap { inner })
 	}
 
 	/// A rectangle of this bitmap, sharing its pixels and palette. `rect` is in the coordinates of
 	/// the bitmap everything was cut from, and is clipped to this one's [`bounds`](Self::bounds).
 	/// The sub-bitmap keeps this one alive. `None` if the firmware is out of memory.
 	pub fn sub(self: &Rc<Self>, rect: Rectangle) -> Option<SubBitMap> {
-		SubBitMap::cut(self.inner, rect, Rc::clone(self))
+		SubBitMap::cut(self.inner.as_ptr(), rect, Rc::clone(self))
 	}
 
 	/// The palette of a 1, 2 or 4-bit palettised bitmap, to recolour it in place. `None` for other
@@ -131,7 +131,7 @@ impl GBitMap {
 	/// given the same [`SharedPalette`], so changing it recolours them all. They show the new
 	/// colours when next drawn: mark their layers dirty.
 	pub fn palette(&self) -> Option<&[Cell<Colour>]> {
-		let len = match unsafe { sys::gbitmap_get_format(self.inner) } {
+		let len = match unsafe { sys::gbitmap_get_format(self.inner.as_ptr()) } {
 			sys::GBitmapFormat_GBitmapFormat1BitPalette => 2,
 			sys::GBitmapFormat_GBitmapFormat2BitPalette => 4,
 			sys::GBitmapFormat_GBitmapFormat4BitPalette => 16,
@@ -139,7 +139,9 @@ impl GBitMap {
 		};
 		// SAFETY: a palettised bitmap's palette holds at least `len` colours, and lives as long as
 		// the bitmap or its root. Every view of it is shared and reaches it through cells
-		Some(unsafe { slice::from_raw_parts(sys::gbitmap_get_palette(self.inner).cast(), len) })
+		Some(unsafe {
+			slice::from_raw_parts(sys::gbitmap_get_palette(self.inner.as_ptr()).cast(), len)
+		})
 	}
 
 	/// The top-left of [`bounds`](Self::bounds).
@@ -154,12 +156,12 @@ impl GBitMap {
 
 	/// The part of the bitmap that gets drawn, usually all of it.
 	pub fn bounds(&self) -> sys::GRect {
-		unsafe { sys::gbitmap_get_bounds(self.inner) }
+		unsafe { sys::gbitmap_get_bounds(self.inner.as_ptr()) }
 	}
 
 	/// The raw bitmap, valid while this `GBitMap` lives.
 	pub fn as_ptr(&self) -> *mut sys::GBitmap {
-		self.inner
+		self.inner.as_ptr()
 	}
 
 	/// Draw with `shared` instead of the bitmap's own palette, so several bitmaps can be recoloured
@@ -168,14 +170,14 @@ impl GBitMap {
 		// SAFETY: &mut self means no palette() borrow is live and, for a root in an Rc, no
 		// sub-bitmap points at the palette the firmware frees here
 		unsafe {
-			sys::gbitmap_set_palette(self.inner, shared.as_sys_ptr(), false);
+			sys::gbitmap_set_palette(self.inner.as_ptr(), shared.as_sys_ptr(), false);
 		}
 	}
 }
 
 impl Drop for GBitMap {
 	fn drop(&mut self) {
-		unsafe { sys::gbitmap_destroy(self.inner) }
+		unsafe { sys::gbitmap_destroy(self.inner.as_ptr()) }
 	}
 }
 
@@ -192,15 +194,17 @@ impl SubBitMap {
 		// SAFETY: base is live, as root keeps it so; the firmware copies it and owns neither its
 		// pixels nor its palette, so destroying the copy frees only the copy. NULL on OOM
 		let inner = unsafe { sys::gbitmap_create_as_sub_bitmap(base, grect(rect)) };
-		(!inner.is_null()).then(|| Self {
-			bitmap: GBitMap { inner },
+		Some(Self {
+			bitmap: GBitMap {
+				inner: NonNull::new(inner)?,
+			},
 			root,
 		})
 	}
 
 	/// A rectangle of this sub-bitmap, as for [`GBitMap::sub`].
 	pub fn sub(&self, rect: Rectangle) -> Option<SubBitMap> {
-		Self::cut(self.bitmap.inner, rect, Rc::clone(&self.root))
+		Self::cut(self.bitmap.inner.as_ptr(), rect, Rc::clone(&self.root))
 	}
 }
 
@@ -220,40 +224,36 @@ impl core::borrow::Borrow<GBitMap> for SubBitMap {
 
 /// A draw command image: vector graphics, from an `svg` or `pdc` resource.
 pub struct DrawCommand {
-	inner: *mut sys::GDrawCommandImage,
+	inner: NonNull<sys::GDrawCommandImage>,
 }
 impl DrawCommand {
 	/// Load the resource `key`. `None` if the firmware is out of memory.
 	pub fn load(key: PdcKey) -> Option<Self> {
 		log::gneiss_log!(Debug, "Loading draw command resource {}", key.0.get());
-		let inner = unsafe { sys::gdraw_command_image_create_with_resource(key.0.get()) };
-		if inner.is_null() {
-			None
-		} else {
-			Some(DrawCommand { inner })
-		}
+		NonNull::new(unsafe { sys::gdraw_command_image_create_with_resource(key.0.get()) })
+			.map(|inner| DrawCommand { inner })
 	}
 
 	/// The size the image draws within, from the point it's drawn at.
 	pub fn bounds(&self) -> Size {
-		size(unsafe { sys::gdraw_command_image_get_bounds_size(self.inner) })
+		size(unsafe { sys::gdraw_command_image_get_bounds_size(self.inner.as_ptr()) })
 	}
 
 	/// The raw image, valid while this `DrawCommand` lives.
 	pub fn as_ptr(&self) -> *mut sys::GDrawCommandImage {
-		self.inner
+		self.inner.as_ptr()
 	}
 }
 impl Drop for DrawCommand {
 	fn drop(&mut self) {
-		unsafe { sys::gdraw_command_image_destroy(self.inner) }
+		unsafe { sys::gdraw_command_image_destroy(self.inner.as_ptr()) }
 	}
 }
 
 /// A draw command sequence: frames of vector graphics, from a directory of `svg` files or an
 /// animated `pdc`.
 pub struct DrawCommandSequence {
-	inner: *mut sys::GDrawCommandSequence,
+	inner: NonNull<sys::GDrawCommandSequence>,
 }
 impl DrawCommandSequence {
 	/// Load the resource `key`. `None` if the firmware is out of memory.
@@ -263,26 +263,22 @@ impl DrawCommandSequence {
 			"Loading draw command sequence resource {}",
 			key.0.get()
 		);
-		let inner = unsafe { sys::gdraw_command_sequence_create_with_resource(key.0.get()) };
-		if inner.is_null() {
-			None
-		} else {
-			Some(DrawCommandSequence { inner })
-		}
+		NonNull::new(unsafe { sys::gdraw_command_sequence_create_with_resource(key.0.get()) })
+			.map(|inner| DrawCommandSequence { inner })
 	}
 
 	/// The size every frame draws within, from the point it's drawn at.
 	pub fn bounds(&self) -> Size {
-		size(unsafe { sys::gdraw_command_sequence_get_bounds_size(self.inner) })
+		size(unsafe { sys::gdraw_command_sequence_get_bounds_size(self.inner.as_ptr()) })
 	}
 
 	/// The raw sequence, valid while this `DrawCommandSequence` lives.
 	pub fn as_ptr(&self) -> *mut sys::GDrawCommandSequence {
-		self.inner
+		self.inner.as_ptr()
 	}
 }
 impl Drop for DrawCommandSequence {
 	fn drop(&mut self) {
-		unsafe { sys::gdraw_command_sequence_destroy(self.inner) }
+		unsafe { sys::gdraw_command_sequence_destroy(self.inner.as_ptr()) }
 	}
 }

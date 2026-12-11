@@ -245,7 +245,7 @@ enum UiAction<'n> {
 	/// Close a [`HeldMenu`]'s menu, by its id
 	CloseMenu(u32, bool),
 	#[cfg(pbl_microphone)]
-	Dictate(NonNull<Dictation>),
+	Dictate(*mut core::ffi::c_void),
 }
 
 /// UI actions deferred until the callback queuing them is done: navigation, and menu reloads.
@@ -384,8 +384,8 @@ impl<'n> UiQueue<'n> {
 		handler: impl FnOnce(Result<&CStr, DictationError>, &mut UiQueue<'_>) + NoWindow + 'static,
 	) {
 		if self.has_room() {
-			let dictation = Dictation::queued(style, core::ptr::null(), handler);
-			self.queue(UiAction::Dictate(dictation));
+			let dictation = Dictation::new(style, core::ptr::null(), handler);
+			self.queue(UiAction::Dictate(dictation.into_raw()));
 		}
 	}
 
@@ -405,7 +405,9 @@ impl<'n> UiQueue<'n> {
 		+ 'static,
 	) {
 		if self.has_room() {
-			self.queue(UiAction::Dictate(dictation_into(window, style, handler)));
+			self.queue(UiAction::Dictate(
+				dictation_into(window, style, handler).into_raw(),
+			));
 		}
 	}
 
@@ -447,7 +449,7 @@ impl<'n> UiQueue<'n> {
 		let window = window.into();
 		// SAFETY: every AnyWindow is a live gneiss window. Only its menu is read, which nothing
 		// writes after the window is made
-		if let Some(menu) = unsafe { (*header(window.ptr)).menu } {
+		if let Some(menu) = unsafe { (*header(window.ptr.as_ptr())).menu } {
 			self.queue(UiAction::Reload(menu));
 		}
 	}
@@ -465,9 +467,9 @@ fn dictation_into<'n, W: TypedWindow<'n>>(
 		&mut UiQueue<'_>,
 	) + NoWindow
 	+ 'static,
-) -> NonNull<Dictation> {
-	let window = window.into().ptr;
-	Dictation::queued(style, window.cast(), move |outcome, queue| {
+) -> Dictation {
+	let window = window.into().ptr.as_ptr();
+	Dictation::new(style, window.cast(), move |outcome, queue| {
 		// SAFETY: a TypedWindow is a live gneiss window of its layout, and dropping it cancels this.
 		// The queue holds the guard, which excludes every other borrow into the window
 		let (layout, mut ctx) = unsafe {
@@ -488,14 +490,14 @@ impl Drop for UiQueue<'_> {
 				unsafe {
 					match action {
 						UiAction::Push(window, animated) => {
-							sys::window_stack_push(window.ptr, animated);
+							sys::window_stack_push(window.ptr.as_ptr(), animated);
 						}
 						UiAction::Pop(animated) => {
 							sys::window_stack_pop(animated);
 						}
 						UiAction::PopAll(animated) => sys::window_stack_pop_all(animated),
 						UiAction::Remove(window, animated) => {
-							sys::window_stack_remove(window.ptr, animated);
+							sys::window_stack_remove(window.ptr.as_ptr(), animated);
 						}
 						// Fires the menu's callbacks, which read its window's data: the handler that
 						// queued this has returned, so nothing borrows it

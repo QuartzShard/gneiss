@@ -350,7 +350,7 @@ impl<L: Layout> ScrollWindow<L> {
 
 	/// The window's [`WindowCtx`], from outside its callbacks.
 	pub fn as_ctx<'g>(&'g mut self, ui: &'g mut UiGuard) -> WindowCtx<'g, L::Data> {
-		let scroll = unsafe { Self::scroll(self.window.ptr) };
+		let scroll = unsafe { Self::scroll(self.window.ptr.as_ptr()) };
 		// SAFETY: as for the rest of the ctx: &mut self and the UiGuard borrow exclude every other
 		// borrow of the scroll layer
 		unsafe { self.window.as_ctx(ui).with_scroll(scroll) }
@@ -408,7 +408,7 @@ impl<L: Layout> ScrollWindow<L> {
 	/// # Safety
 	/// No borrow into the window may be live.
 	unsafe fn replace(&mut self, ui: &mut UiGuard, handler: Option<ClickHandler>) {
-		let window = self.window.ptr;
+		let window = self.window.ptr.as_ptr();
 		// SAFETY: the window is live. The scroll layer's provider calls click_config. While the
 		// window is unloaded there's no scroll layer, and the next load installs the provider
 		unsafe {
@@ -509,7 +509,7 @@ impl<L: Layout> Drop for ScrollWindow<L> {
 	fn drop(&mut self) {
 		// SAFETY: the window is live, its handle is going, and free_data frees the ScrollData new()
 		// installed
-		unsafe { drop_window(self.window.ptr, Self::free_data) };
+		unsafe { drop_window(self.window.ptr.as_ptr(), Self::free_data) };
 	}
 }
 

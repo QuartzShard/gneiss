@@ -218,7 +218,7 @@ impl<S: Sections, D> SimpleMenuWindow<S, D> {
 			sections,
 			data,
 		}))?;
-		let ptr = window.ptr;
+		let ptr = window.ptr.as_ptr();
 		// SAFETY: the window was just made, so nothing borrows into it. Its WindowData is boxed, so
 		// the sections the firmware points into never move, and they're freed only after the menu
 		unsafe {
@@ -255,7 +255,7 @@ impl<S: Sections, D> SimpleMenuWindow<S, D> {
 	pub fn menu<'g>(&'g mut self, _ui: &'g mut UiGuard) -> MenuRef<'g> {
 		// SAFETY: new() set the menu, which lives as long as the window; &mut self and the guard
 		// exclude every other borrow into it
-		unsafe { MenuRef::from_raw((*header(self.0.ptr)).menu.unwrap_unchecked()) }
+		unsafe { MenuRef::from_raw((*header(self.0.ptr.as_ptr())).menu.unwrap_unchecked()) }
 	}
 
 	/// Leak this window and return a handle to it. Afterwards only the handle and the window's own

@@ -1,7 +1,7 @@
 //! The layer tree, and [`DataLayer`] for generic layers that carry and draw their own state.
 extern crate alloc;
 use alloc::boxed::Box;
-use core::marker::PhantomData;
+use core::{marker::PhantomData, ptr::NonNull};
 
 use crate::{
 	alloc::PebbleAlloc,
@@ -137,7 +137,7 @@ pub struct RootLayer {
 
 /// A layer that owns a `T` in its own allocation and can draw it with a [`DrawFn`].
 pub struct DataLayer<T> {
-	ptr:   *mut sys::Layer,
+	ptr:   NonNull<sys::Layer>,
 	_data: PhantomData<Box<LayerData<T>, PebbleAlloc>>,
 }
 
@@ -175,7 +175,8 @@ impl<T> DataLayer<T> {
 	/// any other `DataLayer`.
 	pub unsafe fn from_raw(ptr: *mut sys::Layer) -> Self {
 		Self {
-			ptr,
+			// SAFETY: a layer's, so not null
+			ptr:   unsafe { NonNull::new_unchecked(ptr) },
 			_data: PhantomData,
 		}
 	}
@@ -187,11 +188,11 @@ impl<T> DataLayer<T> {
 		// aligned
 		let _: () = const { assert!(align_of::<LayerData<T>>() <= 4) };
 		let _: () = const { assert!(core::mem::offset_of!(LayerData<T>, val) == VAL_OFFSET) };
-		let ptr = unsafe {
-			sys::layer_create_with_data(grect(frame), size_of::<LayerData<T>>()).as_mut()?
-		};
+		let ptr = NonNull::new(unsafe {
+			sys::layer_create_with_data(grect(frame), size_of::<LayerData<T>>())
+		})?;
 		unsafe {
-			core::ptr::write(sys::layer_get_data(ptr).cast(), LayerData {
+			core::ptr::write(sys::layer_get_data(ptr.as_ptr()).cast(), LayerData {
 				draw: None,
 				val:  data,
 			});
@@ -206,7 +207,7 @@ impl<T> DataLayer<T> {
 		// SAFETY: written in new_with_data, lives until Drop; &mut self excludes other borrows, and
 		// the draw trampoline only runs during render, never inside a borrow of self
 		unsafe {
-			sys::layer_get_data(self.ptr)
+			sys::layer_get_data(self.ptr.as_ptr())
 				.cast::<LayerData<T>>()
 				.as_mut()
 				.unwrap_unchecked()
@@ -224,7 +225,7 @@ impl<T> DataLayer<T> {
 		// this with a pointer to this layer's T
 		self.layer_data().draw =
 			Some(unsafe { core::mem::transmute::<DrawFn<T>, ErasedDrawFn>(draw) });
-		unsafe { sys::layer_set_update_proc(self.ptr, Some(draw_trampoline)) };
+		unsafe { sys::layer_set_update_proc(self.ptr.as_ptr(), Some(draw_trampoline)) };
 		self.mark_dirty();
 		self
 	}
@@ -232,7 +233,7 @@ impl<T> DataLayer<T> {
 	/// Stop drawing this layer's contents.
 	pub fn clear_draw(&mut self) -> &mut Self {
 		self.layer_data().draw = None;
-		unsafe { sys::layer_set_update_proc(self.ptr, None) };
+		unsafe { sys::layer_set_update_proc(self.ptr.as_ptr(), None) };
 		self.mark_dirty();
 		self
 	}
@@ -268,7 +269,7 @@ impl DataLayer<()> {
 
 unsafe impl<T> AsLayer for DataLayer<T> {
 	fn as_ptr(&self) -> *mut sys::Layer {
-		self.ptr
+		self.ptr.as_ptr()
 	}
 }
 impl<T> Drop for DataLayer<T> {
@@ -276,8 +277,8 @@ impl<T> Drop for DataLayer<T> {
 		unsafe {
 			// SAFETY: We don't own this allocation, but we do own the T and must drop() it
 			core::ptr::drop_in_place(self.data());
-			sys::layer_remove_child_layers(self.ptr);
-			sys::layer_destroy(self.ptr);
+			sys::layer_remove_child_layers(self.ptr.as_ptr());
+			sys::layer_destroy(self.ptr.as_ptr());
 		}
 	}
 }

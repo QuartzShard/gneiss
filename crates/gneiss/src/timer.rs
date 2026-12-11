@@ -52,14 +52,16 @@ use core::{cell::Cell, mem::ManuallyDrop, ptr};
 
 use crate::{
 	sys,
-	types::{Callable, CallbackSig, ErasedCallback, ErasedPtr, Sig},
+	types::{Callable, ErasedFn, Sig},
 	ui::NoWindow,
 };
 
 /// A firmware timer.
 /// Takes either an `FnOnce` or `FnMut`, and runs it after a timeout passes. Can be rescheduled
 /// internally by calling the method or by returning `Some(new_timeout)` from the `FnMut`.
-pub struct Timer(ManuallyDrop<ErasedCallback<'static, TimerSig, TimerHeader>>);
+pub struct Timer(ManuallyDrop<TimerFn>);
+
+type TimerFn = ErasedFn<'static, TimerSig, TimerHeader>;
 
 /// A timer callback's signature: no arguments, and the delay before it runs again.
 enum TimerSig {}
@@ -91,7 +93,7 @@ bitflags::bitflags! {
 
 impl Timer {
 	fn new<F: FnMut() -> Option<u32> + NoWindow + 'static>(timeout_ms: u32, callback: F) -> Timer {
-		let inner = ErasedCallback::new(
+		let inner = TimerFn::new(
 			TimerHeader {
 				id:    Cell::new(ptr::null_mut()),
 				flags: Cell::default(),
@@ -99,9 +101,7 @@ impl Timer {
 			callback,
 		);
 
-		let id = unsafe {
-			sys::app_timer_register(timeout_ms, Some(inner.trampoline()), inner.as_raw())
-		};
+		let id = unsafe { sys::app_timer_register(timeout_ms, Some(fired), inner.as_raw()) };
 		inner.header().id.set(id);
 
 		Timer(ManuallyDrop::new(inner))
@@ -140,9 +140,7 @@ impl Timer {
 			// It fired and its call is queued: cancel stops that call, then register again
 			unsafe { sys::app_timer_cancel(id) };
 		}
-		let id = unsafe {
-			sys::app_timer_register(timeout_ms, Some(self.0.trampoline()), self.0.as_raw())
-		};
+		let id = unsafe { sys::app_timer_register(timeout_ms, Some(fired), self.0.as_raw()) };
 		header.id.set(id);
 	}
 
@@ -166,42 +164,41 @@ impl Timer {
 	}
 }
 
-impl CallbackSig for TimerSig {
-	/// The firmware's callback for timers running an `F`.
-	unsafe extern "C" fn trampoline<F: Callable<TimerSig>>(ptr: *mut core::ffi::c_void) {
-		// SAFETY: only an ErasedCallback of an F hands this out, with its own allocation as data. The
-		// allocation lives until Timer's drop frees it outside a callback, or this frees it as its last act
-		let data = unsafe { ErasedPtr::<TimerHeader>::from_raw(ptr) };
-		let header = unsafe { data.header() };
+/// The firmware's callback for every timer.
+unsafe extern "C" fn fired(ptr: *mut core::ffi::c_void) {
+	// SAFETY: only a Timer hands this out, with its own closure as data. That lives until Timer's
+	// drop frees it outside a callback, or this frees it as its last act. Nothing else calls it, and
+	// the event loop can't fire it again meanwhile
+	let mut timer = unsafe { TimerFn::from_raw(ptr) };
+	let header = timer.header();
 
-		// The timer expired to call us
-		header.id.set(ptr::null_mut());
+	// The timer expired to call us
+	header.id.set(ptr::null_mut());
 
-		header.flags.set(header.flags.get() | TimerFlags::RUNNING);
-		// SAFETY: nothing else borrows the closure: Timer never calls it, and fire can't reenter
-		let rearm = unsafe { data.call::<TimerSig, F>(()) };
-		header.flags.set(header.flags.get() & !TimerFlags::RUNNING);
+	header.flags.set(header.flags.get() | TimerFlags::RUNNING);
+	let rearm = timer.call(());
+	let header = timer.header();
+	header.flags.set(header.flags.get() & !TimerFlags::RUNNING);
 
-		// Timer handle was dropped during the handler
-		if header.flags.get().contains(TimerFlags::DROPPED) {
-			if !header.id.get().is_null() {
-				unsafe { sys::app_timer_cancel(header.id.get()) }
-			}
-			unsafe { data.free::<F>() };
-			return;
+	// Timer handle was dropped during the handler
+	if header.flags.get().contains(TimerFlags::DROPPED) {
+		if !header.id.get().is_null() {
+			unsafe { sys::app_timer_cancel(header.id.get()) }
 		}
+		unsafe { ManuallyDrop::drop(&mut timer) };
+		return;
+	}
 
-		// Nothing has rescheduled
-		if header.id.get().is_null() {
-			match rearm {
-				Some(duration) => header.id.set(unsafe {
-					sys::app_timer_register(duration, Some(Self::trampoline::<F>), ptr)
-				}),
-				None if header.flags.get().contains(TimerFlags::DETACHED) => unsafe {
-					data.free::<F>();
-				},
-				None => (),
-			}
+	// Nothing has rescheduled
+	if header.id.get().is_null() {
+		match rearm {
+			Some(duration) => header
+				.id
+				.set(unsafe { sys::app_timer_register(duration, Some(fired), ptr) }),
+			None if header.flags.get().contains(TimerFlags::DETACHED) => unsafe {
+				ManuallyDrop::drop(&mut timer);
+			},
+			None => (),
 		}
 	}
 }

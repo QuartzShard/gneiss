@@ -22,33 +22,39 @@ use crate::{
 
 /// A window's click handler for each button.
 pub struct ClickHandlers {
-	up:              Option<ClickHandler>,
-	select:          Option<ClickHandler>,
-	down:            Option<ClickHandler>,
-	back:            Option<ClickHandler>,
-	// Back has been subscribed to SINGLE or MULTI at some point: the firmware's default Back pop
-	// never comes back after that
-	back_overridden: bool,
+	// By button id
+	funs:  [Option<ClickFn>; 4],
+	// The ClickKinds each is subscribed to. Apart from funs, so they share a word
+	kinds: [u8; 4],
 }
+
+type ClickFn = ErasedFn<'static, ClickSig>;
+
+/// Set in Back's `kinds` once Back has been subscribed to `SINGLE` or `MULTI`: the firmware's default
+/// Back pop never comes back after that.
+const BACK_OVERRIDDEN: u8 = 1 << 7;
+const _: () = assert!(ClickKinds::all().bits() & BACK_OVERRIDDEN == 0);
 
 impl ClickHandlers {
 	pub(super) const fn new() -> Self {
 		Self {
-			up:              None,
-			select:          None,
-			down:            None,
-			back:            None,
-			back_overridden: false,
+			funs:  [const { None }; 4],
+			kinds: [0; 4],
 		}
 	}
 
-	fn get_mut(&mut self, button: Button) -> &mut Option<ClickHandler> {
-		match button {
-			Button::Back => &mut self.back,
-			Button::Up => &mut self.up,
-			Button::Select => &mut self.select,
-			Button::Down => &mut self.down,
-		}
+	fn set(&mut self, button: Button, handler: Option<ClickHandler>) {
+		let (kinds, fun) = handler.map_or((0, None), |handler| {
+			let kinds = handler.subscribed & ClickKinds::all();
+			(kinds.bits(), Some(handler.fun))
+		});
+		let slot = &mut self.kinds[button as usize];
+		*slot = *slot & BACK_OVERRIDDEN | kinds;
+		self.funs[button as usize] = fun;
+	}
+
+	fn kinds(&self, button: Button) -> ClickKinds {
+		ClickKinds::from_bits_truncate(self.kinds[button as usize])
 	}
 }
 
@@ -172,13 +178,13 @@ impl<C: Layout> Window<C> {
 			},
 		);
 		// SAFETY: &mut self keeps the window alive
-		unsafe { replace(self.ptr, ui, button, Some(erased)) };
+		unsafe { replace(self.ptr.as_ptr(), ui, button, Some(erased)) };
 	}
 
 	/// Remove `button`'s click handler.
 	pub fn clear_click_handler(&mut self, ui: &mut UiGuard, button: Button) {
 		// SAFETY: &mut self keeps the window alive
-		unsafe { replace(self.ptr, ui, button, None) };
+		unsafe { replace(self.ptr.as_ptr(), ui, button, None) };
 	}
 }
 
@@ -212,7 +218,7 @@ pub(super) unsafe fn replace_with(
 ) {
 	// SAFETY: no other borrow into the window is live, and holding a UiGuard excludes a running
 	// handler whose box this could drop
-	*unsafe { &mut (*header(window)).clicks }.get_mut(button) = handler;
+	unsafe { &mut (*header(window)).clicks }.set(button, handler);
 	// SAFETY: user code only gets a `&mut UiGuard` outside callbacks, where nothing borrows a
 	// window except through the guard, and the provider only borrows the header's handlers
 	unsafe { ui.os_lend(install) };
@@ -222,17 +228,13 @@ pub(super) unsafe extern "C" fn click_config(context: *mut ffi::c_void) {
 	let _ui = UiGuard::enter_internal();
 	// SAFETY: we never set a click context, so the firmware passes the window
 	let clicks = unsafe { &mut (*header(context.cast())).clicks };
-	let mut back_overridden = clicks.back_overridden;
 	for button in Button::ALL {
-		let Some(handler) = clicks.get_mut(button) else {
-			continue;
-		};
-		let kinds = &handler.subscribed;
+		let kinds = clicks.kinds(button);
 		let id = button as sys::ButtonId;
 		if matches!(button, Button::Back)
 			&& kinds.intersects(ClickKinds::SINGLE | ClickKinds::MULTI)
 		{
-			back_overridden = true;
+			clicks.kinds[Button::Back as usize] |= BACK_OVERRIDDEN;
 		}
 		let slot =
 			|kind: ClickKinds, f: sys::ClickHandler| kinds.contains(kind).then_some(f).flatten();
@@ -281,8 +283,8 @@ pub(super) unsafe extern "C" fn click_config(context: *mut ffi::c_void) {
 			}
 		}
 	}
-	clicks.back_overridden = back_overridden;
-	if back_overridden && clicks.back.is_none() {
+	let back = Button::Back as usize;
+	if clicks.kinds[back] & BACK_OVERRIDDEN != 0 && clicks.funs[back].is_none() {
 		// SAFETY: subscriptions are only valid inside the click config provider, which is here
 		unsafe {
 			sys::window_single_click_subscribe(sys::ButtonId_BUTTON_ID_BACK, Some(back_pop));
@@ -310,7 +312,7 @@ unsafe extern "C" fn click<const KIND: u8>(
 	// SAFETY: we never set a click context, so the firmware passes the window. Only the header's
 	// handlers are borrowed here; the handler reaches the rest through the raw pointer
 	let header = unsafe { header(context.cast()) };
-	let Some(handler) = unsafe { &mut (*header).clicks }.get_mut(button) else {
+	let Some(handler) = &mut unsafe { &mut (*header).clicks }.funs[button as usize] else {
 		return;
 	};
 	let kind = ClickKinds::from_bits_retain(KIND);
@@ -335,5 +337,5 @@ unsafe extern "C" fn click<const KIND: u8>(
 		}
 	};
 	let mut queue = UiQueue::new(&mut ui);
-	handler.fun.call((header, click, &mut queue));
+	handler.call((header, click, &mut queue));
 }

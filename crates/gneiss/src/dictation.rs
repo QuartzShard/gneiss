@@ -41,20 +41,17 @@
 //! One dictation runs at a time: starting another meanwhile logs a warning and drops its handler.
 //! The firmware's dictation session takes about 3.6 KiB of app heap until the handler has run, and
 //! dictating again from the handler briefly takes it twice.
-use alloc::boxed::Box;
 use core::{
 	ffi::{CStr, c_char, c_void},
+	mem::ManuallyDrop,
 	ptr::{self, NonNull},
 };
 
 use crate::{
 	SyncCell, log, sys,
-	timer::Timer,
 	types::{Callable, ErasedFn, Sig},
 	ui::{UiGuard, UiQueue},
 };
-
-extern crate alloc;
 
 /// Why dictation produced no text. `Unavailable` means the phone app doesn't support dictation, none
 /// is connected, or there isn't enough memory.
@@ -152,71 +149,77 @@ impl<F: FnMut(Result<&CStr, DictationError>, &mut UiQueue<'_>)> Callable<Outcome
 	}
 }
 
-/// A dictation, from being queued until its handler runs.
-pub(crate) struct Dictation {
+/// A dictation, from being queued until its handler runs: one allocation, holding the handler.
+pub(crate) struct Dictation(ErasedFn<'static, OutcomeSig, Header>);
+
+struct Header {
 	// Through a pointer so that only apps that dictate link it
-	start:   unsafe fn(Box<Self>),
-	handler: ErasedFn<'static, OutcomeSig>,
+	start: unsafe fn(Dictation),
 	// The window dropping cancels it, or null
-	owner:   *const c_void,
-	style:   DictationStyle,
+	owner: *const c_void,
+	style: DictationStyle,
 }
 
 impl Dictation {
-	/// The allocation is freed by [`run`](Self::run), or once the handler has run.
-	pub(crate) fn queued(
+	pub(crate) fn new(
 		style: DictationStyle,
 		owner: *const c_void,
 		handler: impl FnOnce(Result<&CStr, DictationError>, &mut UiQueue<'_>) + 'static,
-	) -> NonNull<Self> {
+	) -> Self {
 		let mut handler = Some(handler);
 		let handler = move |outcome: Result<&CStr, DictationError>, queue: &mut UiQueue<'_>| {
 			if let Some(handler) = handler.take() {
 				handler(outcome, queue);
 			}
 		};
-		Box::into_non_null(Box::new(Self {
-			start,
-			handler: ErasedFn::new((), handler),
-			owner,
-			style,
-		}))
+		Self(ErasedFn::new(
+			Header {
+				start,
+				owner,
+				style,
+			},
+			handler,
+		))
+	}
+
+	/// For [`run`](Self::run), which frees it.
+	pub(crate) fn into_raw(self) -> *mut c_void {
+		ManuallyDrop::new(self).0.as_raw()
 	}
 
 	/// Start it, pushing the dictation screen. The handler runs from a later event.
 	///
 	/// # Safety
-	/// `this` is from [`queued`](Self::queued), and not used again. No guard is held: the dictation
-	/// screen covering a window fires its callbacks. Whatever the handler reaches stays valid until it
-	/// runs, or until [`cancel`] with its owner.
-	pub(crate) unsafe fn run(this: NonNull<Self>) {
+	/// `raw` is from [`into_raw`](Self::into_raw), and not used again. No guard is held: the
+	/// dictation screen covering a window fires its callbacks. Whatever the handler reaches stays
+	/// valid until it runs, or until [`cancel`] with its owner.
+	pub(crate) unsafe fn run(raw: *mut c_void) {
 		// SAFETY: passed on
 		unsafe {
-			let this = Box::from_non_null(this);
-			(this.start)(this);
+			let this = Self(ManuallyDrop::into_inner(ErasedFn::from_raw(raw)));
+			(this.0.header().start)(this);
 		}
 	}
 
-	fn finish(mut self: Box<Self>, outcome: Result<&CStr, DictationError>) {
+	fn finish(mut self, outcome: Result<&CStr, DictationError>) {
 		let mut ui = UiGuard::enter_internal();
 		let mut queue = UiQueue::new(&mut ui);
-		self.handler.call((outcome, &mut queue));
+		self.0.call((outcome, &mut queue));
 		drop(self);
 	}
 }
 
 struct Active {
-	dictation: Box<Dictation>,
+	dictation: Dictation,
 	stage:     Stage,
 }
 
 enum Stage {
 	Starting,
 	Running(NonNull<sys::DictationSession>),
-	/// It couldn't start. Dropping the timer stops it reporting that
-	Failed {
-		_report: Timer,
-	},
+	/// It couldn't start. The timer reports that from a later event, so that dictating again from
+	/// the handler can't recurse
+	Failed(DictationError, *mut sys::AppTimer),
 }
 
 /// The dictation in progress. Emptied to cancel it, so an outcome arriving afterwards goes nowhere.
@@ -227,13 +230,13 @@ static CANCEL: SyncCell<Option<fn(*const c_void)>> = SyncCell::new(None);
 
 /// # Safety
 /// As for [`Dictation::run`].
-unsafe fn start(dictation: Box<Dictation>) {
+unsafe fn start(dictation: Dictation) {
 	if let Some(active) = ACTIVE.take() {
 		ACTIVE.set(Some(active));
 		log::gneiss_log!(Warn, "already dictating");
 		return;
 	}
-	let style = dictation.style;
+	let style = dictation.0.header().style;
 	CANCEL.set(Some(cancel_active));
 	ACTIVE.set(Some(Active {
 		dictation,
@@ -262,9 +265,14 @@ unsafe fn start(dictation: Box<Dictation>) {
 				Err(error) => {
 					// SAFETY: ours, and not in progress. Does nothing for NULL
 					unsafe { sys::dictation_session_destroy(session) };
-					Stage::Failed {
-						_report: Timer::oneshot(0, move || failed(error)),
+					// SAFETY: no data
+					let timer =
+						unsafe { sys::app_timer_register(0, Some(failed), ptr::null_mut()) };
+					if timer.is_null() {
+						log::gneiss_log!(Error, "no memory to report a failed dictation");
+						return;
 					}
+					Stage::Failed(error, timer)
 				}
 			};
 			ACTIVE.set(Some(Active { dictation, stage }));
@@ -278,9 +286,14 @@ unsafe fn start(dictation: Box<Dictation>) {
 	}
 }
 
-fn failed(error: DictationError) {
-	if let Some(active) = ACTIVE.take() {
-		active.dictation.finish(Err(error));
+unsafe extern "C" fn failed(_: *mut c_void) {
+	// Cancelling cancels the timer, and nothing else starts until this has run
+	if let Some(Active {
+		dictation,
+		stage: Stage::Failed(error, _),
+	}) = ACTIVE.take()
+	{
+		dictation.finish(Err(error));
 	}
 }
 
@@ -296,14 +309,19 @@ fn cancel_active(owner: *const c_void) {
 	let Some(active) = ACTIVE.take() else {
 		return;
 	};
-	if active.dictation.owner != owner {
+	if active.dictation.0.header().owner != owner {
 		ACTIVE.set(Some(active));
 		return;
 	}
-	// While starting, the firmware is still using the session: start destroys it
-	if let Stage::Running(session) = active.stage {
+	match active.stage {
+		// The firmware is still using the session: start destroys it
+		Stage::Starting => {}
 		// SAFETY: ours. In progress, the firmware frees it once its result has been handed over
-		unsafe { sys::dictation_session_destroy(session.as_ptr()) };
+		Stage::Running(session) => unsafe {
+			sys::dictation_session_destroy(session.as_ptr());
+		},
+		// SAFETY: ours, and it hasn't fired, as that empties ACTIVE
+		Stage::Failed(_, timer) => unsafe { sys::app_timer_cancel(timer) },
 	}
 }
 

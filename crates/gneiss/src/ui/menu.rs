@@ -475,7 +475,7 @@ impl<M: Menu> MenuWindow<M> {
 	/// Create a window showing a menu of `data`. `None` if the firmware is out of memory.
 	pub fn new(data: M::Data) -> Option<Self> {
 		let window = Window::new(Some(data))?;
-		let ptr = window.ptr;
+		let ptr = window.ptr.as_ptr();
 		// SAFETY: the window was just created, so nothing else borrows into it. set_callbacks reads
 		// the data straight away, through the context
 		unsafe {
@@ -507,7 +507,7 @@ impl<M: Menu> MenuWindow<M> {
 	pub fn menu<'g>(&'g mut self, _ui: &'g mut UiGuard) -> MenuRef<'g> {
 		// SAFETY: new() set the menu, which lives as long as the window
 		MenuRef {
-			ptr:     unsafe { (*header(self.0.ptr)).menu.unwrap_unchecked() },
+			ptr:     unsafe { (*header(self.0.ptr.as_ptr())).menu.unwrap_unchecked() },
 			_window: PhantomData,
 		}
 	}

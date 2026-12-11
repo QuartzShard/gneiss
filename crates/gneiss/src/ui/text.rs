@@ -1,7 +1,7 @@
 //! Text layers, and growable text for them to own.
 extern crate alloc;
 use alloc::{boxed::Box, string::String, vec::Vec};
-use core::{borrow::Borrow, ffi::CStr, fmt, ops::Deref};
+use core::{borrow::Borrow, ffi::CStr, fmt, ops::Deref, ptr::NonNull};
 
 use crate::{
 	alloc::PebbleAlloc,
@@ -269,7 +269,7 @@ impl<const N: usize> fmt::Write for StackText<N> {
 /// `Rc<Font>` to share one between windows that come and go. [`replace_font`](Self::replace_font)
 /// hands the old font back, to swap between fonts without loading them again.
 pub struct TextLayer<S: Deref<Target = CStr> = &'static CStr, F: Borrow<Font> = Font> {
-	ptr:  *mut sys::TextLayer,
+	ptr:  NonNull<sys::TextLayer>,
 	text: Option<Box<S, PebbleAlloc>>,
 	font: Option<F>,
 }
@@ -278,7 +278,7 @@ impl<S: Deref<Target = CStr>, F: Borrow<Font>> TextLayer<S, F> {
 	/// Create a text layer with no text. `None` if the firmware is out of memory.
 	pub fn new(frame: Rectangle) -> Option<Self> {
 		// SAFETY: no preconditions; NULL on OOM
-		let ptr = unsafe { sys::text_layer_create(grect(frame)).as_mut()? };
+		let ptr = NonNull::new(unsafe { sys::text_layer_create(grect(frame)) })?;
 		Some(Self {
 			ptr,
 			text: None,
@@ -308,7 +308,7 @@ impl<S: Deref<Target = CStr>, F: Borrow<Font>> TextLayer<S, F> {
 			// SAFETY: the boxed S is not moved or mutated again without another repoint, and is
 			// dropped only after the layer is destroyed. Nothing renders between a change and this
 			// call
-			unsafe { sys::text_layer_set_text(self.ptr, text.as_ptr()) };
+			unsafe { sys::text_layer_set_text(self.ptr.as_ptr(), text.as_ptr()) };
 		}
 	}
 
@@ -323,43 +323,43 @@ impl<S: Deref<Target = CStr>, F: Borrow<Font>> TextLayer<S, F> {
 	pub fn replace_font(&mut self, font: F) -> Option<F> {
 		// SAFETY: the font lives as long as the Font, which self.font keeps alive; moving the
 		// handle doesn't move it
-		unsafe { sys::text_layer_set_font(self.ptr, font.borrow().as_ptr()) };
+		unsafe { sys::text_layer_set_font(self.ptr.as_ptr(), font.borrow().as_ptr()) };
 		self.font.replace(font)
 	}
 
 	/// Set the text's colour.
 	pub fn set_text_colour(&mut self, colour: Colour) -> &mut Self {
-		unsafe { sys::text_layer_set_text_color(self.ptr, colour.into()) };
+		unsafe { sys::text_layer_set_text_color(self.ptr.as_ptr(), colour.into()) };
 		self
 	}
 
 	/// Set the colour behind the text.
 	pub fn set_background_colour(&mut self, colour: Colour) -> &mut Self {
-		unsafe { sys::text_layer_set_background_color(self.ptr, colour.into()) };
+		unsafe { sys::text_layer_set_background_color(self.ptr.as_ptr(), colour.into()) };
 		self
 	}
 
 	/// Set how lines align within the layer.
 	pub fn set_alignment(&mut self, alignment: TextAlignment) -> &mut Self {
-		unsafe { sys::text_layer_set_text_alignment(self.ptr, alignment as u8) };
+		unsafe { sys::text_layer_set_text_alignment(self.ptr.as_ptr(), alignment as u8) };
 		self
 	}
 
 	/// What happens to text that doesn't fit the layer.
 	pub fn set_overflow(&mut self, overflow: TextOverflow) -> &mut Self {
-		unsafe { sys::text_layer_set_overflow_mode(self.ptr, overflow as u8) };
+		unsafe { sys::text_layer_set_overflow_mode(self.ptr.as_ptr(), overflow as u8) };
 		self
 	}
 
 	/// Resize the layer, keeping its origin.
 	pub fn set_size(&mut self, size: Size) -> &mut Self {
-		unsafe { sys::text_layer_set_size(self.ptr, gsize(size)) };
+		unsafe { sys::text_layer_set_size(self.ptr.as_ptr(), gsize(size)) };
 		self
 	}
 
 	/// The size the current text takes up when rendered.
 	pub fn content_size(&self) -> Size {
-		size(unsafe { sys::text_layer_get_content_size(self.ptr) })
+		size(unsafe { sys::text_layer_get_content_size(self.ptr.as_ptr()) })
 	}
 
 	/// Wrap lines along the edge of a round screen, `inset` pixels in from it. Inside a
@@ -372,14 +372,14 @@ impl<S: Deref<Target = CStr>, F: Borrow<Font>> TextLayer<S, F> {
 	/// Call it after adding the layer to a window. Before that, it does nothing. Measure
 	/// [`content_size`](Self::content_size) afterwards.
 	pub fn enable_screen_text_flow(&mut self, inset: u8) -> &mut Self {
-		unsafe { sys::text_layer_enable_screen_text_flow_and_paging(self.ptr, inset) };
+		unsafe { sys::text_layer_enable_screen_text_flow_and_paging(self.ptr.as_ptr(), inset) };
 		self
 	}
 
 	/// Wrap lines to the layer again, undoing
 	/// [`enable_screen_text_flow`](Self::enable_screen_text_flow).
 	pub fn restore_default_text_flow(&mut self) -> &mut Self {
-		unsafe { sys::text_layer_restore_default_text_flow_and_paging(self.ptr) };
+		unsafe { sys::text_layer_restore_default_text_flow_and_paging(self.ptr.as_ptr()) };
 		self
 	}
 }
@@ -397,7 +397,7 @@ impl<S: Deref<Target = CStr> + Default, F: Borrow<Font>> TextLayer<S, F> {
 }
 unsafe impl<S: Deref<Target = CStr>, F: Borrow<Font>> AsLayer for TextLayer<S, F> {
 	fn as_ptr(&self) -> *mut sys::Layer {
-		unsafe { sys::text_layer_get_layer(self.ptr) }
+		unsafe { sys::text_layer_get_layer(self.ptr.as_ptr()) }
 	}
 }
 
@@ -407,7 +407,7 @@ impl<S: Deref<Target = CStr>, F: Borrow<Font>> Drop for TextLayer<S, F> {
 		// freed one
 		unsafe {
 			sys::layer_remove_child_layers(self.as_ptr());
-			sys::text_layer_destroy(self.ptr);
+			sys::text_layer_destroy(self.ptr.as_ptr());
 		}
 	}
 }

@@ -69,57 +69,58 @@ impl<T: Default> Default for SyncCell<T> {
 	}
 }
 
-/// Crate internal `Box<dyn FnMut>`, smaller than a vtable approach, for a closure gneiss calls
-/// through this handle, such as a click handler. The call and drop shims are written into the handle
-/// at runtime, so they need no load-time relocation, and a closure that captures nothing needs no
-/// allocation.
+/// Crate internal `Box<dyn FnMut>` in one word, with a `Header` from the closure's owner.
 ///
-/// A closure called by the firmware, which only hands back a data pointer, needs [`ErasedCallback`].
+/// - With nothing to store, neither captures nor a header, the word is the closure's call shim.
+/// - Otherwise it points to one allocation: [`Head`], then the closure.
+///
+/// Bit 0 tells them apart: set in every Thumb function pointer, clear in every allocation's. The shims
+/// are written at runtime, so unlike a vtable they need no load-time relocation.
+///
+/// With a header, the word can be a firmware callback's data: [`as_raw`](Self::as_raw) and
+/// [`from_raw`](Self::from_raw).
+#[repr(transparent)]
 pub(crate) struct ErasedFn<'f, S: Sig, Header = ()> {
-	ptr:  ErasedPtr<Header>, // -> BoxState<Header, F>
-	// rust-call spreads the argument tuple over registers instead of passing a pointer to it
-	call: for<'a, 'b> unsafe extern "rust-call" fn(ErasedPtr<Header>, S::Args<'a, 'b>) -> S::Output,
-	drop: Option<unsafe fn(ErasedPtr<Header>)>,
-	_f:   PhantomData<&'f ()>,
+	ptr: ErasedPtr,
+	_f:  PhantomData<(&'f (), fn(S), Header)>,
 }
 
-/// Crate internal `Box<dyn FnMut>` for a closure the firmware calls back: the firmware is handed
-/// [`trampoline`](Self::trampoline), a C function made per closure type by the signature's
-/// [`CallbackSig`], and [`as_raw`](Self::as_raw) as its data, the pair a firmware registration takes.
-/// The trampoline gets the closure back from [`ErasedPtr`] alone, with [`ErasedPtr::call`] and
-/// [`ErasedPtr::free`]. Always allocates: the firmware holds the allocation's address.
-pub(crate) struct ErasedCallback<'f, S: CallbackSig, Header> {
-	ptr:        ErasedPtr<Header>, // -> BoxState<Header, F>
-	trampoline: unsafe extern "C" fn(*mut ffi::c_void),
-	drop:       Option<unsafe fn(ErasedPtr<Header>)>,
-	_f:         PhantomData<(&'f (), fn(S))>,
-}
+const _: () = assert!(
+	cfg!(target_arch = "arm"),
+	"ErasedFn needs Thumb function pointers"
+);
 
-/// The allocation behind an [`ErasedFn`] or [`ErasedCallback`]. The header comes first, so a pointer to
-/// the whole is also a pointer to the header, readable without knowing `F`. `fun` is only reached by
-/// casting back to `BoxState<Header, F>` where `F` is known: its offset depends on `F`'s alignment.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+struct ErasedPtr(NonNull<()>);
+
+// rust-call spreads the argument tuple over registers instead of passing a pointer to it
+type CallShim<S> = for<'a, 'b> unsafe extern "rust-call" fn(
+	ErasedPtr,
+	<S as Sig>::Args<'a, 'b>,
+) -> <S as Sig>::Output;
+
+/// The start of every [`ErasedFn`] allocation, readable without knowing the closure's type.
 #[repr(C)]
-struct BoxState<Header, F> {
-	header: Header, // Metadata from the closure's owner
-	fun:    F,      // The closure and its captures, inline
+struct Head<S: Sig, Header> {
+	call:   CallShim<S>,
+	drop:   unsafe fn(ErasedPtr),
+	header: Header,
 }
 
-/// The signature of an [`ErasedFn`] or [`ErasedCallback`]. `'b` is a short borrow of a context living
-/// for `'a`, such as `&'b mut UiQueue<'a>`
+/// An [`ErasedFn`]'s allocation. `fun` is only reached where `F` is known: its offset depends on
+/// `F`'s alignment.
+#[repr(C)]
+struct Allocation<S: Sig, Header, F> {
+	head: Head<S, Header>,
+	fun:  F,
+}
+
+/// The signature of an [`ErasedFn`]. `'b` is a short borrow of a context living for `'a`, such as
+/// `&'b mut UiQueue<'a>`
 pub(crate) trait Sig {
 	type Args<'a: 'b, 'b>: Tuple;
 	type Output;
-}
-
-/// A signature whose closures the firmware calls back, through a C trampoline made per closure
-/// type. Tying the trampoline to the signature means [`ErasedCallback::new`] instantiates it with the
-/// same `F` it boxes, so the two can't be mismatched.
-pub(crate) trait CallbackSig: Sig + Sized {
-	/// The firmware's callback for an `F`, given an [`ErasedCallback::as_raw`] pointer as its data.
-	///
-	/// # Safety
-	/// `data` must be a live [`ErasedCallback`]'s allocation holding an `F`.
-	unsafe extern "C" fn trampoline<F: Callable<Self>>(data: *mut ffi::c_void);
 }
 
 /// Calling an `F` with a [`Sig`]'s arguments. One blanket impl per signature, over the matching
@@ -128,146 +129,122 @@ pub(crate) trait Callable<S: Sig> {
 	fn call<'a: 'b, 'b>(&mut self, args: S::Args<'a, 'b>) -> S::Output;
 }
 
-/// Box `fun` behind `header`, returning its pointer and the drop that frees it. A `BoxState` that is
-/// a ZST isn't allocated: the pointer is dangling, aligned for it, and there's nothing to drop.
-fn boxed<Header, F>(
-	header: Header,
-	fun: F,
-) -> (ErasedPtr<Header>, Option<unsafe fn(ErasedPtr<Header>)>) {
-	let (ptr, _) = Box::into_raw_with_allocator(Box::new_in(BoxState { header, fun }, PebbleAlloc));
-	let needs_drop =
-		size_of::<BoxState<Header, F>>() != 0 || mem::needs_drop::<BoxState<Header, F>>();
-	(
-		// SAFETY: from a Box, so not null
-		ErasedPtr(unsafe { NonNull::new_unchecked(ptr) }.cast()),
-		needs_drop.then_some(ErasedPtr::<Header>::free::<F> as unsafe fn(ErasedPtr<Header>)),
-	)
-}
-
 impl<'f, S: Sig, Header> ErasedFn<'f, S, Header> {
-	pub(crate) fn new<F: Callable<S> + 'f>(header: Header, f: F) -> Self {
-		let (ptr, drop) = boxed(header, f);
+	pub(crate) fn new<F: Callable<S> + 'f>(header: Header, fun: F) -> Self {
+		let ptr = if const { size_of::<(Header, F)>() == 0 && !mem::needs_drop::<(Header, F)>() } {
+			mem::forget((header, fun));
+			let call: CallShim<S> = ErasedPtr::call_inline::<S, F>;
+			call as *mut ()
+		} else {
+			let allocation = Allocation {
+				head: Head::<S, Header> {
+					call: ErasedPtr::call_allocated::<S, Header, F>,
+					drop: ErasedPtr::free::<S, Header, F>,
+					header,
+				},
+				fun,
+			};
+			Box::into_raw_with_allocator(Box::new_in(allocation, PebbleAlloc))
+				.0
+				.cast()
+		};
 		Self {
-			ptr,
-			call: ErasedPtr::<Header>::call_shim::<S, F>,
-			drop,
-			_f: PhantomData,
+			// SAFETY: a function's or a Box's, so not null
+			ptr: ErasedPtr(unsafe { NonNull::new_unchecked(ptr) }),
+			_f:  PhantomData,
 		}
 	}
 
+	/// The allocation's head. `None` if the word is the call shim.
+	fn head(&self) -> Option<*mut Head<S, Header>> {
+		let ptr = self.ptr.0.as_ptr();
+		(ptr.addr() & 1 == 0).then_some(ptr.cast())
+	}
+
 	pub(crate) fn call<'a: 'b, 'b>(&mut self, args: S::Args<'a, 'b>) -> S::Output {
-		// SAFETY: the allocation and call were paired in new, and &mut self keeps the allocation live
+		// SAFETY: the word is one or the other, as new made it. &mut self keeps any allocation live
 		// and excludes any other borrow of the closure
-		unsafe { (self.call)(self.ptr, args) }
+		unsafe {
+			let call = match self.head() {
+				Some(head) => (*head).call,
+				None => mem::transmute::<ErasedPtr, CallShim<S>>(self.ptr),
+			};
+			call(self.ptr, args)
+		}
+	}
+
+	/// The header. [`call`](Self::call) only borrows the closure, so through another handle from
+	/// [`from_raw`](Self::from_raw) this stays readable while that runs.
+	pub(crate) fn header(&self) -> &Header {
+		const { assert!(size_of::<Header>() != 0) };
+		// SAFETY: a header always allocates, &self keeps that live, and nothing borrows the header
+		// mutably
+		unsafe { &(*self.ptr.0.as_ptr().cast::<Head<S, Header>>()).header }
+	}
+
+	/// The word, for [`from_raw`](Self::from_raw).
+	pub(crate) fn as_raw(&self) -> *mut ffi::c_void {
+		self.ptr.0.as_ptr().cast()
+	}
+
+	/// The closure back from [`as_raw`](Self::as_raw). It isn't dropped with this.
+	///
+	/// # Safety
+	/// `raw` must be from an `ErasedFn` of this type, not dropped while this is used, and only one
+	/// handle may call the closure at a time.
+	pub(crate) unsafe fn from_raw(raw: *mut ffi::c_void) -> mem::ManuallyDrop<Self> {
+		mem::ManuallyDrop::new(Self {
+			// SAFETY: as_raw only ever gives a non-null pointer
+			ptr: ErasedPtr(unsafe { NonNull::new_unchecked(raw.cast()) }),
+			_f:  PhantomData,
+		})
 	}
 }
 
 impl<S: Sig, Header> Drop for ErasedFn<'_, S, Header> {
 	fn drop(&mut self) {
-		if let Some(drop) = self.drop {
-			// SAFETY: the allocation and drop were paired in new, and this is the only drop
-			unsafe { drop(self.ptr) };
+		if let Some(head) = self.head() {
+			// SAFETY: the allocation is live, its drop was paired with it in new, and this is the
+			// only drop
+			unsafe { ((*head).drop)(self.ptr) };
 		}
 	}
 }
 
-impl<'f, S: CallbackSig, Header> ErasedCallback<'f, S, Header> {
-	pub(crate) fn new<F: Callable<S> + 'f>(header: Header, f: F) -> Self {
-		let (ptr, drop) = boxed(header, f);
-		Self {
-			ptr,
-			trampoline: S::trampoline::<F>,
-			drop,
-			_f: PhantomData,
-		}
-	}
-
-	/// The C function to register with the firmware, alongside [`as_raw`](Self::as_raw).
-	pub(crate) fn trampoline(&self) -> unsafe extern "C" fn(*mut ffi::c_void) {
-		self.trampoline
-	}
-
-	/// The header. The closure is only ever borrowed alone, so it stays readable while that runs.
-	pub(crate) fn header(&self) -> &Header {
-		// SAFETY: &self keeps the allocation live, and nothing borrows the header mutably
-		unsafe { self.ptr.header() }
-	}
-
-	/// The allocation's pointer as a firmware callback's data, for the trampoline to turn back into
-	/// an [`ErasedPtr`] with [`ErasedPtr::from_raw`].
-	pub(crate) fn as_raw(&self) -> *mut ffi::c_void {
-		self.ptr.0.as_ptr().cast()
-	}
-}
-
-impl<S: CallbackSig, Header> Drop for ErasedCallback<'_, S, Header> {
-	fn drop(&mut self) {
-		if let Some(drop) = self.drop {
-			// SAFETY: the allocation and drop were paired in new, and this is the only drop
-			unsafe { drop(self.ptr) };
-		}
-	}
-}
-
-/// Points to an [`ErasedFn`]'s or [`ErasedCallback`]'s allocation: reaches the header without knowing
-/// the closure's type, and the closure itself where the type is known.
-#[repr(transparent)]
-pub(crate) struct ErasedPtr<Header>(NonNull<Header>);
-impl<Header> Clone for ErasedPtr<Header> {
-	fn clone(&self) -> Self {
-		*self
-	}
-}
-impl<Header> Copy for ErasedPtr<Header> {}
-impl<Header> ErasedPtr<Header> {
-	/// The pointer back from a firmware callback's data.
-	///
+/// The shims, as methods so they can use the `rust-call` ABI, which takes only `self` and a tuple.
+impl ErasedPtr {
 	/// # Safety
-	/// `raw` must come from [`ErasedCallback::as_raw`] on an `ErasedCallback<_, _, Header>`.
-	pub(crate) unsafe fn from_raw(raw: *mut ffi::c_void) -> Self {
-		// SAFETY: ErasedCallback::as_raw only ever gives a non-null pointer
-		Self(unsafe { NonNull::new_unchecked(raw.cast()) })
-	}
-
-	/// The header.
-	///
-	/// # Safety
-	/// The allocation must stay live for `'a`, and nothing may borrow the header mutably meanwhile.
-	pub(crate) unsafe fn header<'a>(self) -> &'a Header {
-		// SAFETY: the header is at the start of the allocation, which the caller keeps live
-		unsafe { self.0.as_ref() }
-	}
-
-	/// Call the closure, borrowing it alone so the header stays readable.
-	///
-	/// # Safety
-	/// The allocation must be live and hold an `F`, with no other borrow of the closure while it
-	/// runs.
-	pub(crate) unsafe fn call<S: Sig, F: Callable<S>>(self, args: S::Args<'_, '_>) -> S::Output {
-		// SAFETY: the caller vouches this is a live BoxState<Header, F> with its closure unborrowed
-		let f = unsafe { &mut (*self.0.cast::<BoxState<Header, F>>().as_ptr()).fun };
-		f.call(args)
-	}
-
-	/// Drop the header and closure, and free the allocation.
-	///
-	/// # Safety
-	/// The allocation must hold an `F`, be live with no borrow into it, and never be used again.
-	pub(crate) unsafe fn free<F>(self) {
-		// SAFETY: the caller vouches this is the BoxState<Header, F> made by `boxed`, freed once
-		drop(unsafe {
-			Box::from_raw_in(self.0.cast::<BoxState<Header, F>>().as_ptr(), PebbleAlloc)
-		});
-	}
-
-	/// [`call`](Self::call) as an [`ErasedFn`] stores it: a method, so it can use the `rust-call`
-	/// ABI, which takes only `self` and a tuple.
-	unsafe extern "rust-call" fn call_shim<S: Sig, F: Callable<S>>(
+	/// `F` must be zero-sized, with nothing to drop, and a value of it must have been forgotten.
+	#[expect(clippy::unused_self, reason = "CallShim's signature")]
+	unsafe extern "rust-call" fn call_inline<S: Sig, F: Callable<S>>(
 		self,
 		args: S::Args<'_, '_>,
 	) -> S::Output {
-		// SAFETY: ErasedFn::new paired this shim with its BoxState<Header, F>, and ErasedFn::call's
-		// &mut self excludes any other borrow of the closure
-		unsafe { self.call::<S, F>(args) }
+		// SAFETY: a zero-sized F lives at any aligned address
+		unsafe { NonNull::<F>::dangling().as_mut() }.call(args)
+	}
+
+	/// # Safety
+	/// `self` must point to a live `Allocation<S, Header, F>`, with its closure not borrowed.
+	unsafe extern "rust-call" fn call_allocated<S: Sig, Header, F: Callable<S>>(
+		self,
+		args: S::Args<'_, '_>,
+	) -> S::Output {
+		// SAFETY: passed on. Borrows the closure alone, so the header stays readable
+		let fun = unsafe { &mut (*self.0.cast::<Allocation<S, Header, F>>().as_ptr()).fun };
+		fun.call(args)
+	}
+
+	/// # Safety
+	/// `self` must point to a live `Allocation<S, Header, F>` with no borrow into it, and never be
+	/// used again.
+	unsafe fn free<S: Sig, Header, F>(self) {
+		// SAFETY: passed on
+		drop(unsafe {
+			Box::from_raw_in(
+				self.0.cast::<Allocation<S, Header, F>>().as_ptr(),
+				PebbleAlloc,
+			)
+		});
 	}
 }

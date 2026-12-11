@@ -31,7 +31,7 @@ pub struct ActionCtx<'a> {
 	ui:        &'a UiGuard,
 	menu:      NonNull<sys::ActionMenu>,
 	#[cfg(pbl_microphone)]
-	dictation: Option<NonNull<Dictation>>,
+	dictation: Option<Dictation>,
 }
 
 impl ActionCtx<'_> {
@@ -61,7 +61,7 @@ impl ActionCtx<'_> {
 		handler: impl FnOnce(Result<&CStr, DictationError>, &mut UiQueue<'_>) + NoWindow + 'static,
 	) {
 		if self.can_dictate() {
-			self.dictation = Some(Dictation::queued(style, ptr::null(), handler));
+			self.dictation = Some(Dictation::new(style, ptr::null(), handler));
 		}
 	}
 
@@ -432,7 +432,7 @@ unsafe extern "C" fn perform<D: 'static, A: 'static>(
 		// SAFETY: the menu is open, and the window is 'static. Inserting it fires its callbacks,
 		// which take their own guard
 		Some(Reply::Window(window)) => unsafe {
-			sys::action_menu_set_result_window(menu, window.0.ptr);
+			sys::action_menu_set_result_window(menu, window.0.ptr.as_ptr());
 		},
 		Some(Reply::Arg(arg)) => {
 			// SAFETY: action_menu_to paired the window with hand_arg_to for its layout
@@ -444,9 +444,9 @@ unsafe extern "C" fn perform<D: 'static, A: 'static>(
 	}
 	#[cfg(pbl_microphone)]
 	if let Some(dictation) = dictation {
-		// SAFETY: just queued, with no guard held. The firmware can remove the menu from under the
+		// SAFETY: no guard is held. The firmware can remove the menu from under the
 		// dictation screen
-		unsafe { Dictation::run(dictation) };
+		unsafe { Dictation::run(dictation.into_raw()) };
 	}
 }
 

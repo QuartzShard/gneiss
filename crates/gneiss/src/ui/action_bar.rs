@@ -233,7 +233,7 @@ impl<L: Layout, B: Borrow<GBitMap> + 'static> ActionWindow<L, B> {
 	pub fn action_bar<'g>(&'g mut self, _ui: &'g mut UiGuard) -> &'g mut ActionBar<B> {
 		// SAFETY: &mut self excludes other borrows of this window; the UiGuard borrow excludes any
 		// click handler, the only other place that reaches the bar
-		unsafe { &mut (*Self::action_data(self.window.ptr)).bar }
+		unsafe { &mut (*Self::action_data(self.window.ptr.as_ptr())).bar }
 	}
 
 	/// Replace `button`'s click handler, subscribed to `kinds`. Takes effect immediately if the
@@ -284,7 +284,7 @@ impl<L: Layout, B: Borrow<GBitMap> + 'static> ActionWindow<L, B> {
 	/// # Safety
 	/// No borrow into the window may be live.
 	unsafe fn replace(&mut self, ui: &mut UiGuard, button: Button, handler: Option<ClickHandler>) {
-		let window = self.window.ptr;
+		let window = self.window.ptr.as_ptr();
 		// SAFETY: the window is live. The bar's own provider calls click_config, so it's installed
 		// through the bar, which holds it until it's on the window
 		unsafe {
@@ -343,7 +343,7 @@ impl<L: Layout, B: Borrow<GBitMap> + 'static> Drop for ActionWindow<L, B> {
 	fn drop(&mut self) {
 		// SAFETY: the window is live, its handle is going, and free_data frees the ActionData new()
 		// installed
-		unsafe { drop_window(self.window.ptr, Self::free_data) };
+		unsafe { drop_window(self.window.ptr.as_ptr(), Self::free_data) };
 	}
 }
 
