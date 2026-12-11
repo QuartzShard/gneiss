@@ -2,7 +2,8 @@
 //!
 //! [`UiQueue::dictate_into`] hands the outcome to a handler running on a window, and
 //! [`UiQueue::dictate`] to one that needs no window. Either way the handler gets a [`UiQueue`], to
-//! push a window with the result or to dictate again:
+//! push a window with the result or to dictate again. An action menu's actions have the same two on
+//! their [`ActionCtx`](crate::ui::ActionCtx).
 //!
 //! ```no_run
 //! # extern crate alloc;

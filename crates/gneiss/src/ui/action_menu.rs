@@ -5,19 +5,160 @@ use alloc::boxed::Box;
 use core::{
 	convert::Infallible,
 	ffi::{CStr, c_void},
+	mem,
 	ptr::{self, NonNull},
 };
 
 use crate::{
+	SyncCell,
 	alloc::{Arena, ArenaFill, Handle},
 	sys,
 	ui::{AnyWindow, Layout, NoWindow, TypedWindow, UiGuard, graphics::Colour, window},
 };
+#[cfg(pbl_microphone)]
+use crate::{
+	dictation::{Dictation, DictationError, DictationStyle},
+	ui::{UiQueue, WindowCtx, dictation_into},
+};
 
 /// Runs when its item is picked, with the menu's data and the item's index in its level's
-/// [`items`](ActionMenu::items). The guard reaches other windows through
-/// [`StaticWindow::borrow`](super::StaticWindow::borrow).
-pub type ActionFn<D, A = Infallible> = fn(&mut D, u16, &UiGuard) -> Option<Reply<A>>;
+/// [`items`](ActionMenu::items). The menu closes afterwards, unless the action
+/// [holds](ActionCtx::hold) it open.
+pub type ActionFn<D, A = Infallible> = fn(&mut D, u16, &mut ActionCtx<'_>) -> Option<Reply<A>>;
+
+/// What an action can do with the menu it was picked from, and with other windows.
+pub struct ActionCtx<'a> {
+	ui:        &'a UiGuard,
+	menu:      NonNull<sys::ActionMenu>,
+	#[cfg(pbl_microphone)]
+	dictation: Option<NonNull<Dictation>>,
+}
+
+impl ActionCtx<'_> {
+	/// The guard, which reaches other windows through
+	/// [`StaticWindow::borrow`](super::StaticWindow::borrow).
+	pub fn ui(&self) -> &UiGuard {
+		self.ui
+	}
+
+	/// Keep the menu open once the action returns, ignoring buttons until the [`HeldMenu`] drops or
+	/// closes it. Holding a menu again replaces its earlier `HeldMenu`, which then does nothing.
+	pub fn hold(&mut self) -> HeldMenu {
+		let id = HOLD_ID.get().wrapping_add(1);
+		HOLD_ID.set(id);
+		HELD.set(Some(self.menu));
+		// SAFETY: the menu is open while it performs an action
+		unsafe { sys::action_menu_freeze(self.menu.as_ptr()) };
+		HeldMenu { id }
+	}
+
+	/// As [`UiQueue::dictate`], once the action returns. One per action: another logs a warning and
+	/// drops its handler.
+	#[cfg(pbl_microphone)]
+	pub fn dictate(
+		&mut self,
+		style: DictationStyle,
+		handler: impl FnOnce(Result<&CStr, DictationError>, &mut UiQueue<'_>) + NoWindow + 'static,
+	) {
+		if self.can_dictate() {
+			self.dictation = Some(Dictation::queued(style, ptr::null(), handler));
+		}
+	}
+
+	/// As [`UiQueue::dictate_into`], once the action returns. One per action, as for
+	/// [`dictate`](Self::dictate).
+	#[cfg(pbl_microphone)]
+	pub fn dictate_into<W: TypedWindow<'static>>(
+		&mut self,
+		window: W,
+		style: DictationStyle,
+		handler: impl FnOnce(
+			Option<&mut W::Layout>,
+			&mut WindowCtx<'_, <W::Layout as Layout>::Data>,
+			Result<&CStr, DictationError>,
+			&mut UiQueue<'_>,
+		) + NoWindow
+		+ 'static,
+	) {
+		if self.can_dictate() {
+			self.dictation = Some(dictation_into(window, style, handler));
+		}
+	}
+
+	#[cfg(pbl_microphone)]
+	fn can_dictate(&self) -> bool {
+		if self.dictation.is_some() {
+			crate::log::gneiss_log!(Warn, "already dictating");
+		}
+		self.dictation.is_none()
+	}
+}
+
+/// An action menu kept open by [`ActionCtx::hold`], such as until the phone replies. Dropping it
+/// lets the user pick again, and [`UiQueue::close_menu`](super::UiQueue::close_menu) closes the
+/// menu. If the menu has already closed, both do nothing.
+///
+/// The menu ignores every button while held, Back included, so forgetting or otherwise leaking this
+/// leaves the user no way out but quitting the app. Don't do that.
+///
+/// Replying by voice, leaving the menu open if that fails:
+///
+/// ```no_run
+/// # use gneiss::{dictation::DictationStyle, ui::*};
+/// # struct Contact;
+/// # fn send(_: &core::ffi::CStr) {}
+/// fn reply(_: &mut Contact, _: u16, menu: &mut ActionCtx<'_>) -> Option<Reply> {
+///     let held = menu.hold();
+///     menu.dictate(DictationStyle::default(), move |outcome, queue| {
+///         if let Ok(text) = outcome {
+///             send(text);
+///             queue.close_menu(held, true);
+///         }
+///     });
+///     None
+/// }
+/// ```
+#[must_use = "dropping it lets the menu close"]
+pub struct HeldMenu {
+	id: u32,
+}
+
+/// The menu last held, until it closes.
+static HELD: SyncCell<Option<NonNull<sys::ActionMenu>>> = SyncCell::new(None);
+/// The id of the latest [`HeldMenu`]. A later menu can have the same address, but not the same id.
+static HOLD_ID: SyncCell<u32> = SyncCell::new(0);
+
+/// The menu held as `id`, unless it has closed or been held again.
+fn held(id: u32) -> Option<*mut sys::ActionMenu> {
+	HELD.get()
+		.filter(|_| HOLD_ID.get() == id)
+		.map(NonNull::as_ptr)
+}
+
+impl HeldMenu {
+	/// The id for [`close`](Self::close), no longer reopening the menu when dropped.
+	pub(super) fn into_id(self) -> u32 {
+		mem::ManuallyDrop::new(self).id
+	}
+
+	/// # Safety
+	/// No guard is held: closing the menu fires the callbacks of the window under it.
+	pub(super) unsafe fn close(id: u32, animated: bool) {
+		if let Some(menu) = held(id) {
+			// SAFETY: the menu is open, and the caller holds no guard
+			unsafe { sys::action_menu_close(menu, animated) };
+		}
+	}
+}
+
+impl Drop for HeldMenu {
+	fn drop(&mut self) {
+		if let Some(menu) = held(self.id) {
+			// SAFETY: the menu is open
+			unsafe { sys::action_menu_unfreeze(menu) };
+		}
+	}
+}
 
 /// What an action hands back as the menu closes: a window to close onto, or an argument for the
 /// window the menu was opened for with [`UiQueue::action_menu_to`](super::UiQueue::action_menu_to),
@@ -57,14 +198,14 @@ pub enum ActionItem<'t, D, A = Infallible> {
 ///     enabled: bool,
 /// }
 ///
-/// fn toggle(alarm: &mut Alarm, _: u16, _: &UiGuard) -> Option<Reply> {
+/// fn toggle(alarm: &mut Alarm, _: u16, _: &mut ActionCtx<'_>) -> Option<Reply> {
 ///     alarm.enabled = !alarm.enabled;
 ///     None
 /// }
 ///
 /// const SNOOZE_MINUTES: [u8; 3] = [5, 10, 15];
 ///
-/// fn snooze(_: &mut Alarm, index: u16, _: &UiGuard) -> Option<Reply> {
+/// fn snooze(_: &mut Alarm, index: u16, _: &mut ActionCtx<'_>) -> Option<Reply> {
 ///     let _minutes = SNOOZE_MINUTES[usize::from(index)];
 ///     None
 /// }
@@ -275,8 +416,17 @@ unsafe extern "C" fn perform<D: 'static, A: 'static>(
 	};
 	// Held so the action can't navigate: the firmware still uses the menu once this returns
 	let ui = UiGuard::enter_internal();
+	let mut ctx = ActionCtx {
+		ui: &ui,
+		// SAFETY: the firmware passes its open menu
+		menu: unsafe { NonNull::new_unchecked(menu) },
+		#[cfg(pbl_microphone)]
+		dictation: None,
+	};
 	// SAFETY: the firmware runs one action at a time, and nothing else borrows the data
-	let reply = handler(unsafe { &mut (*open).data }, index, &ui);
+	let reply = handler(unsafe { &mut (*open).data }, index, &mut ctx);
+	#[cfg(pbl_microphone)]
+	let dictation = ctx.dictation;
 	drop(ui);
 	match reply {
 		// SAFETY: the menu is open, and the window is 'static. Inserting it fires its callbacks,
@@ -292,13 +442,23 @@ unsafe extern "C" fn perform<D: 'static, A: 'static>(
 		}
 		None => {}
 	}
+	#[cfg(pbl_microphone)]
+	if let Some(dictation) = dictation {
+		// SAFETY: just queued, with no guard held. The firmware can remove the menu from under the
+		// dictation screen
+		unsafe { Dictation::run(dictation) };
+	}
 }
 
 unsafe extern "C" fn did_close<D: 'static, A: 'static>(
-	_menu: *mut sys::ActionMenu,
+	menu: *mut sys::ActionMenu,
 	_performed: *const sys::ActionMenuItem,
 	context: *mut c_void,
 ) {
+	// Before the data drops, which could own the HeldMenu
+	if HELD.get().is_some_and(|held| held.as_ptr() == menu) {
+		HELD.set(None);
+	}
 	// SAFETY: context is the Open build() leaked, and the menu is done with it
 	let open = unsafe { Box::from_raw(context.cast::<Open<D, A>>()) };
 	// SAFETY: the levels are the menu's, which is closing

@@ -36,10 +36,10 @@ use gneiss::{
 	resource::font::Font,
 	sys,
 	ui::{
-		ActionItem, ActionMenu, ActionMenuStyle, Button, ClickKinds, HeapText, Layer, Layout,
-		LevelMode, Menu, MenuCanvas, MenuIndex, MenuItem, MenuList, MenuListFill, MenuSection,
-		MenuWindow, Reply, ResultWindow, ScrollWindow, SimpleMenuWindow, StackText, StaticWindow,
-		TextAlignment, TextLayer, UiGuard, UiQueue, Window, WindowCtx,
+		ActionCtx, ActionItem, ActionMenu, ActionMenuStyle, Button, ClickKinds, HeapText, Layer,
+		Layout, LevelMode, Menu, MenuCanvas, MenuIndex, MenuItem, MenuList, MenuListFill,
+		MenuSection, MenuWindow, Reply, ResultWindow, ScrollWindow, SimpleMenuWindow, StackText,
+		StaticWindow, TextAlignment, TextLayer, UiGuard, UiQueue, Window, WindowCtx,
 		graphics::{GContext, Point, Rectangle, Size},
 	},
 };
@@ -392,7 +392,7 @@ fn open_actions(queue: &mut UiQueue<'_>) {
 }
 
 /// The fruit are in `ABOUT_FRUIT`'s order, across its sections.
-fn show_fruit(_: &mut (), index: u16, _: &UiGuard) -> Option<Reply<RootArg>> {
+fn show_fruit(_: &mut (), index: u16, _: &mut ActionCtx<'_>) -> Option<Reply<RootArg>> {
 	let about = ABOUT_FRUIT
 		.iter()
 		.flat_map(|section| section.iter())
@@ -400,7 +400,7 @@ fn show_fruit(_: &mut (), index: u16, _: &UiGuard) -> Option<Reply<RootArg>> {
 	Some(Reply::Window(ResultWindow::new(&READER, about)))
 }
 
-fn show_face(_: &mut (), index: u16, _: &UiGuard) -> Option<Reply<RootArg>> {
+fn show_face(_: &mut (), index: u16, _: &mut ActionCtx<'_>) -> Option<Reply<RootArg>> {
 	Some(Reply::Window(ResultWindow::new(
 		&READER,
 		FACES[usize::from(index)],
